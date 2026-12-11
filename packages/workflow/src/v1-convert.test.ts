@@ -447,23 +447,13 @@ describe('convertV1Workflows: approvals and limits in a V2 run', () => {
     { variable: 'value', equals: 1, cases: [[1, true], [2, false], ['1', false], [true, false], [null, false], [undefined, false], [[], false], [{}, false]] },
     { variable: 'value', equals: '1', cases: [['1', true], ['2', false], [1, false], [false, false], [null, false], [undefined, false]] },
     { variable: 'pr.merged', equals: false, cases: [[false, true], [true, false], ['false', false], [0, false], [null, false], [undefined, false]] },
+  // Each case pairs an input with the branch V1 took for it.
   ])('admits every V1 input type for $variable equals $equals and keeps the same branch', async ({ variable, equals, cases }) => {
-    // Load the frozen runner without adding its Bun-only types to this package's build.
-    const legacy: {
-      executeWorkflowRun: (id: string, workflow: { steps: { id: string; type: string }[] }, payload: { variables: Record<string, unknown> }) => Promise<{
-        status: string;
-        steps: { stepId: string }[];
-      }>;
-    } = await import(new URL('../../runner/src/workflow-engine.ts', import.meta.url).href);
     const spawn = (id: string) => ({ id, type: 'tool', tool: 'spawn_session', arguments: { task: `Run ${id}.`, workspace: 'app' } });
     const steps = [{ id: 'check', type: 'conditional', condition: { variable, equals }, then: [spawn('matched')], else: [spawn('unmatched')] }];
     const wf = one(steps);
     for (const [value, matches] of cases) {
       const data = value === undefined ? {} : { [variable]: value };
-      const v1 = await legacy.executeWorkflowRun('legacy', { steps }, { variables: data });
-      expect(v1.status).toBe('ok');
-      expect(v1.steps.map((step) => step.stepId)).toEqual(['check', matches ? 'matched' : 'unmatched']);
-
       const admitted = resolveTriggerInput(triggerDataSchema(wf.definition), data);
       expect(admitted.errors, JSON.stringify(data)).toEqual([]);
       const v2 = await runInV2(wf, {}, admitted.input);

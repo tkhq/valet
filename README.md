@@ -139,8 +139,6 @@ flowchart TB
 | `deploy/` | Helm chart + vendored agent-sandbox controller |
 | `docker/` | Sandbox container images |
 
-A few legacy packages (`packages/worker`, `packages/client`, `packages/runner`, `backend/`) remain from the original Cloudflare + Modal stack. They are frozen — kept only for the existing production deploy — and are slated for deletion. Don't build on them.
-
 ## Development
 
 ```bash

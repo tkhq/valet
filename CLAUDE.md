@@ -6,8 +6,6 @@ Do NOT add "Co-Authored-by" trailers mentioning AI models in commits, PRs, or co
 
 Valet is a hosted background coding agent platform. The current (v2) stack: `packages/api` (Hono on Node) hosts `@valet/engine` (portable agent loop over pi-agent-core); sessions run in sandboxes via pluggable providers (docker in dev, kubernetes in the helm deploy, local/virtual in tests); state lives in Postgres (`store-postgres` — embedded PGlite in dev); `packages/web` is the client. Each personal or team workspace has one orchestrator, backed by a full agent session.
 
-The legacy stack (`packages/worker`/`client`/`runner`, `backend/`, Cloudflare + Modal) is frozen for the existing prod deploy and slated for deletion — don't build on it. Worker deploys pin commit `35b398e5`; `packages/worker` is excluded from root `pnpm typecheck` (check it in isolation if ever needed).
-
 ## The dev loop
 
 ```bash
@@ -172,8 +170,6 @@ make k8s-sandbox-install # vendored agent-sandbox CRD/controller (run first)
 make k8s-build / k8s-up / k8s-logs / k8s-down
 ```
 
-Legacy-stack commands (worker/Modal/D1 deploys) live in the Makefile and `scripts/deploy.sh`; don't extend them.
-
 ## Structure & conventions
 
 ```
@@ -189,7 +185,6 @@ packages/
   shared/           # shared types (add cross-package entities here FIRST)
   sdk/              # integration/channel contracts, MCP client, UI components
   plugin-*/         # one package per integration/skill
-  client|worker|runner/ + backend/   # FROZEN legacy
 deploy/             # helm chart + vendored agent-sandbox controller
 docs/specs/         # dated YYYY-MM-DD-*-design.md = v2 (current, maintain these);
                     #   undated = legacy-stack specs (accurate for frozen code only)

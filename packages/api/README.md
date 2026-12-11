@@ -6,9 +6,6 @@ WebSocket, better-auth, the `EngineHost` around `@valet/engine`, the
 host, the observability bootstrap, and the `valet` CLI. The compiled
 single binary also embeds the web client's static build and migrations.
 
-This is **not** the Cloudflare worker. The frozen legacy worker lives at
-`packages/worker`.
-
 ## Run it
 
 Requirements: a Docker daemon (default sandbox backend) and

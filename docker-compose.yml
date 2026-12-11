@@ -1,20 +1,4 @@
 services:
-  opencode:
-    build: .
-    ports:
-      - "4096:4096"
-    environment:
-      - OPENCODE_SERVER_PASSWORD=${OPENCODE_SERVER_PASSWORD}
-      # LLM Providers - add keys for providers you want
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
-    volumes:
-      - ./workspaces:/workspace
-    restart: unless-stopped
-
   # Local Keycloak for testing the auth-v2 OIDC/SSO path (make dev-keycloak).
   # Imports the `valet` realm (client `valet` / secret `valet-dev-secret`,
   # users alice@valet.test + bob@valet.test, password `password`).

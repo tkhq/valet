@@ -3,8 +3,7 @@
 The Valet web client. Vite + React 19 + Tailwind 3 + TanStack
 Router/Query + Radix primitives.
 
-This is **not** the legacy `packages/client` — that stays frozen for the
-production Cloudflare deploy. This package targets `packages/api` and is
+This package targets `packages/api` and is
 served by it in production (bundled into the single binary and the k8s
 api image).
 

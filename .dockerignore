@@ -19,5 +19,3 @@ dist
 .claude
 docs
 scripts/tmp
-backend/__pycache__
-backend/.venv

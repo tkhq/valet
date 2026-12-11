@@ -55,4 +55,4 @@ When the guide or available tools do not establish a capability:
 4. Check `packages/plugin-*/plugin.yaml` for plugin configuration, `packages/workflow` for DAG behavior, `packages/api/src/routes` for APIs, and `packages/web` for UI.
 5. Cite supporting `path@dev-v2` evidence when answering an advanced capability question. If you cannot read that ref, state the limit.
 
-Do not use `main`, `packages/client`, `packages/worker`, `packages/runner`, `backend`, undated legacy specs, or implementation plans as evidence of current product behavior. Do not invent a feature, integration, or template that code and available tools do not establish.
+Do not use undated legacy specs, or implementation plans as evidence of current product behavior. Do not invent a feature, integration, or template that code and available tools do not establish.
