@@ -6,5 +6,6 @@
     "types": []
   },
   "include": ["src/**/*"],
-  "references": [{ "path": "../sdk" }, { "path": "../shared" }]
+  "exclude": ["src/**/*.test.ts"],
+  "references": [{ "path": "../engine" }, { "path": "../plugin-slack" }]
 }

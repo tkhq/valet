@@ -1,0 +1,793 @@
+/**
+ * Tests for auth provisioning: the admission rule and the better-auth hooks
+ * that wire it into signup/social/SSO flows and post-create bookkeeping.
+ */
+import { describe, expect, it, beforeEach } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { APIError, type AuthMiddleware } from "better-auth/api";
+import { symmetricEncrypt } from "better-auth/crypto";
+import type { Account, BetterAuthOptions, User } from "better-auth";
+import type { CredentialStore } from "@valet/engine";
+import { freshTestPgDb } from "../test-helpers/pg-test-db.js";
+import type { AppDb } from "../lib/drizzle.js";
+import {
+  apikey,
+  invites,
+  orgMembers,
+  orgs,
+  teamJoinEligibilities,
+  teamMembers,
+  teams,
+  users,
+} from "../schema/index.js";
+import { PgCredentialStore } from "../plugins/credential-store.js";
+import { deriveSecretKey } from "../lib/secret-crypto.js";
+import { createInvite } from "./invites.js";
+import { ensureOrg } from "../services/org.js";
+import { DEFAULT_MCP_REGISTRATION, type AuthConfig } from "./config.js";
+import type { InstanceConfig } from "../config/instance-config.js";
+import { CLIENT_TEAM_KEY_METADATA_MESSAGE, PERSONAL_TEAM_KEY_MUTATION_MESSAGE } from "./api-key-hooks.js";
+import { ADMIN_EMAIL_RESERVED_MESSAGE, buildAuthHooks, evaluateAdmission, INVITE_REQUIRED_MESSAGE } from "./provisioning.js";
+
+// better-auth's real `GenericEndpointContext` is a large request-plumbing object
+// (session config, adapters, cookie helpers, rate-limit state, …) that's
+// impractical to fabricate whole in a test, and isn't importable here without
+// adding `@better-auth/core` as a direct dependency (it's better-auth's own
+// transitive dep). `provisioning.ts`'s hook functions are deliberately typed
+// against a narrower `HookContext` (`{ path?, body? }`) that every real context
+// structurally satisfies — see that type's doc comment — so a real context
+// always carries what these hooks read. These two helpers hold the single cast
+// each bridging that gap; they don't paper over a genuine type disagreement.
+type DbHookContext = Parameters<
+  NonNullable<NonNullable<NonNullable<NonNullable<BetterAuthOptions["databaseHooks"]>["user"]>["create"]>["before"]>
+>[1];
+
+/** A sign-in token as better-auth stores it with `encryptOAuthTokens` on. */
+function stored(token: string): Promise<string> {
+  return symmetricEncrypt({ key: "test-secret", data: token });
+}
+
+function dbHookCtx(partial: { path: string; body?: Record<string, unknown> }): DbHookContext {
+  return partial as DbHookContext;
+}
+
+function middlewareCtx(partial: { path: string; body?: Record<string, unknown> }): Parameters<AuthMiddleware>[0] {
+  return partial as Parameters<AuthMiddleware>[0];
+}
+
+function baseConfig(overrides: Partial<AuthConfig> = {}): AuthConfig {
+  return {
+    methods: ["password"],
+    primaryMethod: "password",
+    secret: "test-secret",
+    baseUrl: "http://localhost:8788",
+    trustedOrigins: [],
+    allowedEmailDomains: [],
+    social: {},
+    sandboxJwtMaster: "test-secret",
+    mcp: DEFAULT_MCP_REGISTRATION,
+    ...overrides,
+  };
+}
+
+async function seedUser(db: AppDb, id: string, email: string) {
+  await db.insert(users).values({ id, email, name: id, role: "member" });
+}
+
+describe("evaluateAdmission", () => {
+  let db: AppDb;
+
+  beforeEach(async () => {
+    ({ appDb: db } = await freshTestPgDb());
+  });
+
+  it("never admits the first user as admin for being first", async () => {
+    // Zero users: no invite means no admission, and open signup or an allowed domain gives member only.
+    expect(await evaluateAdmission(db, baseConfig(), "anyone@nowhere.test")).toEqual({ allowed: false });
+    expect(await evaluateAdmission(db, baseConfig({ allowSignup: true }), "anyone@nowhere.test")).toEqual({ allowed: true, role: "member" });
+    expect(await evaluateAdmission(db, baseConfig({ allowedEmailDomains: ["nowhere.test"] }), "anyone@nowhere.test"))
+      .toEqual({ allowed: true, role: "member" });
+  });
+
+  it("admits unrestricted signups as members only when explicitly enabled", async () => {
+    await seedUser(db, "existing", "existing@example.test");
+    expect(await evaluateAdmission(db, baseConfig({ allowSignup: true }), "new@other.test")).toEqual({ allowed: true, role: "member" });
+    expect(await evaluateAdmission(db, baseConfig(), "new@other.test")).toEqual({ allowed: false });
+    // A configured domain allow-list still fences signup.
+    const fenced = baseConfig({ allowSignup: true, allowedEmailDomains: ["corp.test"] });
+    expect(await evaluateAdmission(db, fenced, "new@other.test")).toEqual({ allowed: false });
+    expect(await evaluateAdmission(db, fenced, "new@corp.test")).toEqual({ allowed: true, role: "member" });
+  });
+
+  it("admits a matching email domain as member (case-insensitive, exact domain)", async () => {
+    await seedUser(db, "u1", "existing@x.test");
+    const cfg = baseConfig({ allowedEmailDomains: ["example.com"] });
+    expect(await evaluateAdmission(db, cfg, "New@Example.COM")).toEqual({ allowed: true, role: "member" });
+  });
+
+  it("does NOT match a subdomain of an allowed domain", async () => {
+    await seedUser(db, "u1", "existing@x.test");
+    const cfg = baseConfig({ allowedEmailDomains: ["example.com"] });
+    expect(await evaluateAdmission(db, cfg, "user@sub.example.com")).toEqual({ allowed: false });
+  });
+
+  it("admits a valid invite by code with the invite's role", async () => {
+    await seedUser(db, "u1", "existing@x.test");
+    const cfg = baseConfig();
+    const { invite, code } = await createInvite(db, { role: "admin", createdBy: "admin1" });
+    expect(await evaluateAdmission(db, cfg, "whoever@nowhere.test", code)).toEqual({
+      allowed: true,
+      role: "admin",
+      inviteId: invite.id,
+    });
+  });
+
+  it("admits a valid invite by email with the invite's role, when no code is given", async () => {
+    await seedUser(db, "u1", "existing@x.test");
+    const cfg = baseConfig();
+    const { invite } = await createInvite(db, { email: "invitee@nowhere.test", role: "member", createdBy: "admin1" });
+    expect(await evaluateAdmission(db, cfg, "invitee@nowhere.test")).toEqual({
+      allowed: true,
+      role: "member",
+      inviteId: invite.id,
+    });
+  });
+
+  it("denies when nothing matches", async () => {
+    await seedUser(db, "u1", "existing@x.test");
+    const cfg = baseConfig();
+    expect(await evaluateAdmission(db, cfg, "nobody@nowhere.test")).toEqual({ allowed: false });
+  });
+
+  it("admits the first user as admin only through an admin invite", async () => {
+    const cfg = baseConfig({ allowedEmailDomains: ["example.com"] });
+    const { invite } = await createInvite(db, { email: "first@nowhere.test", role: "member", createdBy: "admin1" });
+    // Zero users: a member invite stays a member invite.
+    expect(await evaluateAdmission(db, cfg, "first@nowhere.test")).toEqual({ allowed: true, role: "member", inviteId: invite.id });
+  });
+
+  it("precedence: an admin invite beats an allowlisted domain (invite role wins, inviteId set)", async () => {
+    await seedUser(db, "u1", "existing@x.test");
+    const cfg = baseConfig({ allowedEmailDomains: ["example.com"] });
+    const { invite } = await createInvite(db, { email: "person@example.com", role: "admin", createdBy: "admin1" });
+    // The invite rule runs before the domain rule, so a declared admin whose
+    // domain is also allowlisted is admitted as admin, not downgraded to member.
+    const result = await evaluateAdmission(db, cfg, "person@example.com");
+    expect(result).toEqual({ allowed: true, role: "admin", inviteId: invite.id });
+    // evaluateAdmission never mutates — the invite stays unaccepted until acceptInvite runs.
+    const rows = await db.select().from(invites).where(eq(invites.id, invite.id)).limit(1);
+    expect(rows[0]?.acceptedBy).toBeNull();
+  });
+
+  it("an allowlisted-domain email with NO invite falls through to the domain rule as member", async () => {
+    await seedUser(db, "u1", "existing@x.test");
+    const cfg = baseConfig({ allowedEmailDomains: ["example.com"] });
+    // No invite for this email — the domain rule is the fallback and grants member.
+    expect(await evaluateAdmission(db, cfg, "nobody@example.com")).toEqual({ allowed: true, role: "member" });
+  });
+
+  it("a non-allowlisted email with an invite gets the invite's role (domain rule irrelevant)", async () => {
+    await seedUser(db, "u1", "existing@x.test");
+    const cfg = baseConfig({ allowedEmailDomains: ["example.com"] });
+    const { invite } = await createInvite(db, { email: "outsider@other.test", role: "member", createdBy: "admin1" });
+    expect(await evaluateAdmission(db, cfg, "outsider@other.test")).toEqual({
+      allowed: true,
+      role: "member",
+      inviteId: invite.id,
+    });
+  });
+
+  it("an invalid/expired code falls back to an email-matched invite", async () => {
+    await seedUser(db, "u1", "existing@x.test");
+    const cfg = baseConfig();
+    const { invite } = await createInvite(db, { email: "person@nowhere.test", role: "member", createdBy: "admin1" });
+    expect(await evaluateAdmission(db, cfg, "person@nowhere.test", "not-a-real-code")).toEqual({
+      allowed: true,
+      role: "member",
+      inviteId: invite.id,
+    });
+  });
+});
+
+function makeUser(overrides: Partial<User & Record<string, unknown>> = {}): User & Record<string, unknown> {
+  const now = new Date();
+  return {
+    id: "u-new",
+    email: "new@nowhere.test",
+    name: "New User",
+    emailVerified: false,
+    createdAt: now,
+    updatedAt: now,
+    role: "member",
+    ...overrides,
+  };
+}
+
+function makeAccount(overrides: Partial<Account> = {}): Account {
+  const now = new Date();
+  return {
+    id: "acct-1",
+    createdAt: now,
+    updatedAt: now,
+    providerId: "google",
+    accountId: "google-sub-1",
+    userId: "u-new",
+    ...overrides,
+  };
+}
+
+describe("buildAuthHooks", () => {
+  let db: AppDb;
+  let credentialStore: CredentialStore;
+
+  beforeEach(async () => {
+    const fresh = await freshTestPgDb();
+    db = fresh.appDb;
+    credentialStore = new PgCredentialStore(fresh.pgdb, deriveSecretKey("test-key"));
+    // Seed one existing user so "first user → admin" doesn't dominate every test.
+    await seedUser(db, "existing", "existing@x.test");
+  });
+
+  describe("beforeHook (signup invite gate)", () => {
+    it("throws APIError with the exact rejection copy when signup is denied", async () => {
+      const cfg = baseConfig();
+      const { beforeHook } = buildAuthHooks({ db, cfg, credentialStore });
+
+      let caught: unknown;
+      try {
+        await beforeHook(middlewareCtx({ path: "/sign-up/email", body: { email: "nobody@nowhere.test" } }));
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(APIError);
+      expect((caught as APIError).message).toBe(INVITE_REQUIRED_MESSAGE);
+      expect((caught as APIError).message).toBe("an invite is required to join this deployment");
+    });
+
+    it("refuses a password sign-up that names an admin email without an admin code", async () => {
+      const cfg = baseConfig({ adminEmails: ["boss@corp.test"], allowSignup: true });
+      await createInvite(db, { email: "declared@corp.test", role: "admin", createdBy: "config" });
+      const { beforeHook } = buildAuthHooks({ db, cfg, credentialStore });
+      for (const email of ["Boss@Corp.test", "declared@corp.test"]) {
+        await expect(beforeHook(middlewareCtx({ path: "/sign-up/email", body: { email } })))
+          .rejects.toMatchObject({ message: ADMIN_EMAIL_RESERVED_MESSAGE });
+      }
+      // A member code does not unlock it either; an admin code does.
+      const member = await createInvite(db, { role: "member", createdBy: "admin1" });
+      await expect(beforeHook(middlewareCtx({ path: "/sign-up/email", body: { email: "boss@corp.test", inviteCode: member.code } })))
+        .rejects.toMatchObject({ message: ADMIN_EMAIL_RESERVED_MESSAGE });
+      const admin = await createInvite(db, { role: "admin", createdBy: "bootstrap" });
+      await expect(beforeHook(middlewareCtx({ path: "/sign-up/email", body: { email: "boss@corp.test", inviteCode: admin.code } })))
+        .resolves.not.toThrow();
+    });
+
+    it("does not throw when the domain admits the signup", async () => {
+      const cfg = baseConfig({ allowedEmailDomains: ["example.com"] });
+      const { beforeHook } = buildAuthHooks({ db, cfg, credentialStore });
+      await expect(
+        beforeHook(middlewareCtx({ path: "/sign-up/email", body: { email: "person@example.com" } })),
+      ).resolves.not.toThrow();
+    });
+
+    it("ignores non-signup paths entirely", async () => {
+      const cfg = baseConfig();
+      const { beforeHook } = buildAuthHooks({ db, cfg, credentialStore });
+      await expect(beforeHook(middlewareCtx({ path: "/callback/google", body: {} }))).resolves.not.toThrow();
+    });
+
+    it("refuses a personal create that stamps metadata.teamId", async () => {
+      const cfg = baseConfig();
+      const { beforeHook } = buildAuthHooks({ db, cfg, credentialStore });
+      await expect(
+        beforeHook(
+          middlewareCtx({
+            path: "/api-key/create",
+            body: { name: "stolen", metadata: { teamId: "team_1" } },
+          }),
+        ),
+      ).rejects.toMatchObject({ message: CLIENT_TEAM_KEY_METADATA_MESSAGE });
+    });
+
+    it("refuses personal delete of a team-pinned key", async () => {
+      const cfg = baseConfig();
+      const { beforeHook } = buildAuthHooks({ db, cfg, credentialStore });
+      await db.insert(apikey).values({
+        id: "key_team",
+        name: "CI",
+        referenceId: "existing",
+        key: "hashed",
+        metadata: JSON.stringify({ teamId: "team_1", createdBy: "existing" }),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      await expect(
+        beforeHook(middlewareCtx({ path: "/api-key/delete", body: { keyId: "key_team" } })),
+      ).rejects.toMatchObject({ message: PERSONAL_TEAM_KEY_MUTATION_MESSAGE });
+    });
+  });
+
+  describe("databaseHooks.user.create.before", () => {
+    it("social path: denied without a matching invite (returns false)", async () => {
+      const cfg = baseConfig();
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+      const result = await databaseHooks!.user!.create!.before!(
+        makeUser({ email: "outsider@nowhere.test" }),
+        dbHookCtx({ path: "/callback/google" }),
+      );
+      expect(result).toBe(false);
+    });
+
+    it("social path: admitted with an email-targeted invite, role stamped from the invite", async () => {
+      const cfg = baseConfig();
+      const { invite } = await createInvite(db, { email: "invitee@nowhere.test", role: "admin", createdBy: "admin1" });
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+      const result = await databaseHooks!.user!.create!.before!(
+        makeUser({ email: "invitee@nowhere.test" }),
+        dbHookCtx({ path: "/callback/google" }),
+      );
+      expect(result).not.toBe(false);
+      expect(result).toMatchObject({ data: { role: "admin" } });
+      // The invite is not yet consumed — that happens in `.after`.
+      const rows = await db.select().from(invites).where(eq(invites.id, invite.id)).limit(1);
+      expect(rows[0]?.acceptedBy).toBeNull();
+    });
+
+    it("SSO path: always admitted, role member for a non-first user", async () => {
+      const cfg = baseConfig();
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+      const result = await databaseHooks!.user!.create!.before!(
+        makeUser({ email: "sso-user@nowhere.test" }),
+        dbHookCtx({ path: "/sso/callback/keycloak" }),
+      );
+      expect(result).not.toBe(false);
+      expect(result).toMatchObject({ data: { role: "member" } });
+    });
+
+    it("AUTH_ADMIN_EMAILS: SSO and verified Google/GitHub sign-ins become admin; an unverified social email does not", async () => {
+      const cfg = baseConfig({ adminEmails: ["boss@corp.test"] });
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+      const create = databaseHooks!.user!.create!.before!;
+      expect(await create(makeUser({ email: "Boss@corp.test" }), dbHookCtx({ path: "/sso/callback/keycloak" })))
+        .toMatchObject({ data: { role: "admin" } });
+      expect(await create(makeUser({ email: "boss@corp.test", emailVerified: true }), dbHookCtx({ path: "/callback/google" })))
+        .toMatchObject({ data: { role: "admin" } });
+      // Unverified: the social gate applies as for anyone, and there is no invite or domain.
+      expect(await create(makeUser({ email: "boss@corp.test", emailVerified: false }), dbHookCtx({ path: "/callback/github" }))).toBe(false);
+      // Not listed: SSO admits as member.
+      expect(await create(makeUser({ email: "staff@corp.test" }), dbHookCtx({ path: "/sso/callback/keycloak" })))
+        .toMatchObject({ data: { role: "member" } });
+    });
+
+    it("SSO path: the first user (empty db) is a member without an admin invite", async () => {
+      const fresh = await freshTestPgDb();
+      db = fresh.appDb;
+      credentialStore = new PgCredentialStore(fresh.pgdb, deriveSecretKey("test-key"));
+      const cfg = baseConfig();
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+      const result = await databaseHooks!.user!.create!.before!(
+        makeUser({ email: "first@nowhere.test" }),
+        dbHookCtx({ path: "/sso/callback/keycloak" }),
+      );
+      expect(result).toMatchObject({ data: { role: "member" } });
+    });
+
+    it("password signup path: role stamped from the admission rule (domain match)", async () => {
+      const cfg = baseConfig({ allowedEmailDomains: ["example.com"] });
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+      const result = await databaseHooks!.user!.create!.before!(
+        makeUser({ email: "person@example.com" }),
+        dbHookCtx({ path: "/sign-up/email", body: { email: "person@example.com" } }),
+      );
+      expect(result).toMatchObject({ data: { role: "member" } });
+    });
+  });
+
+  describe("databaseHooks.user.create.after", () => {
+    it("creates the org (if absent), inserts org_members, and accepts the matched invite", async () => {
+      const cfg = baseConfig();
+      const { invite } = await createInvite(db, { email: "invitee@nowhere.test", role: "admin", createdBy: "admin1" });
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+
+      const user = makeUser({ id: "u-invitee", email: "invitee@nowhere.test" });
+      const before = await databaseHooks!.user!.create!.before!(user, dbHookCtx({ path: "/callback/google" }));
+      expect(before).not.toBe(false);
+      const stampedRole = (before as { data: { role: string } }).data.role;
+
+      // Simulate the persisted row `.after` receives: same email, stamped role.
+      await db
+        .insert(users)
+        .values({ id: user.id, email: user.email, name: user.name, role: stampedRole as "admin" | "member" });
+      await databaseHooks!.user!.create!.after!({ ...user, role: stampedRole }, dbHookCtx({ path: "/callback/google" }));
+
+      const orgRows = await db.select().from(orgs).limit(1);
+      const org = orgRows[0];
+      expect(org).toBeDefined();
+      const membershipRows = await db
+        .select()
+        .from(orgMembers)
+        .where(eq(orgMembers.userId, "u-invitee"))
+        .limit(1);
+      expect(membershipRows[0]).toMatchObject({ orgId: org!.id, userId: "u-invitee", role: "admin" });
+
+      const inviteRows = await db.select().from(invites).where(eq(invites.id, invite.id)).limit(1);
+      expect(inviteRows[0]?.acceptedBy).toBe("u-invitee");
+    });
+
+    it("reuses the existing org row rather than creating a second one", async () => {
+      const cfg = baseConfig();
+      await db.insert(orgs).values({ id: "org-preexisting", name: "Pre-existing", createdAt: Date.now() });
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+
+      const user = makeUser({ id: "u-plain", email: "plain@nowhere.test", role: "member" });
+      await db.insert(users).values({ id: user.id, email: user.email, name: user.name, role: "member" });
+      await databaseHooks!.user!.create!.after!(user, dbHookCtx({ path: "/callback/google" }));
+
+      const allOrgs = await db.select().from(orgs);
+      expect(allOrgs).toHaveLength(1);
+      expect(allOrgs[0].id).toBe("org-preexisting");
+    });
+  });
+
+  describe("databaseHooks.account.create.after", () => {
+    it("writes google tokens to the credential store under both google plugin services", async () => {
+      const cfg = baseConfig();
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+
+      await databaseHooks!.account!.create!.after!(
+        makeAccount({ providerId: "google", userId: "u-new", accessToken: await stored("gtok"), refreshToken: await stored("grefresh") }),
+        dbHookCtx({ path: "/callback/google" }),
+      );
+
+      const calendarCred = await credentialStore.get({ type: "user", id: "u-new" }, "google_calendar");
+      const workspaceCred = await credentialStore.get({ type: "user", id: "u-new" }, "google_workspace");
+      expect(calendarCred).toEqual({ type: "oauth2", accessToken: "gtok", refreshToken: "grefresh" });
+      expect(workspaceCred).toEqual({ type: "oauth2", accessToken: "gtok", refreshToken: "grefresh" });
+    });
+
+    it("passes plaintext tokens through unchanged", async () => {
+      const cfg = baseConfig();
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+
+      await databaseHooks!.account!.create!.after!(
+        makeAccount({ providerId: "google", userId: "u-new", accessToken: "ya29.plain-token", refreshToken: "1//plain-refresh" }),
+        dbHookCtx({ path: "/callback/google" }),
+      );
+
+      const cred = await credentialStore.get({ type: "user", id: "u-new" }, "google_calendar");
+      expect(cred).toEqual({ type: "oauth2", accessToken: "ya29.plain-token", refreshToken: "1//plain-refresh" });
+    });
+
+    it("writes github tokens as identity-only, capturing expiresAt from the account row", async () => {
+      const cfg = baseConfig();
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+      const expiresAt = new Date("2026-08-01T00:00:00Z");
+
+      await databaseHooks!.account!.create!.after!(
+        makeAccount({ providerId: "github", userId: "u-new", accessToken: await stored("htok"), accessTokenExpiresAt: expiresAt }),
+        dbHookCtx({ path: "/callback/github" }),
+      );
+
+      const cred = await credentialStore.get({ type: "user", id: "u-new" }, "github");
+      expect(cred).toEqual({
+        type: "oauth2",
+        accessToken: "htok",
+        refreshToken: undefined,
+        expiresAt: expiresAt.getTime(),
+        metadata: { identityOnly: true },
+      });
+    });
+
+    it("writes github tokens with expiresAt undefined when the account row has no expiry", async () => {
+      const cfg = baseConfig();
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+
+      await databaseHooks!.account!.create!.after!(
+        makeAccount({ providerId: "github", userId: "u-new", accessToken: await stored("htok") }),
+        dbHookCtx({ path: "/callback/github" }),
+      );
+
+      const cred = await credentialStore.get({ type: "user", id: "u-new" }, "github");
+      expect(cred).toEqual({
+        type: "oauth2",
+        accessToken: "htok",
+        refreshToken: undefined,
+        expiresAt: undefined,
+        metadata: { identityOnly: true },
+      });
+    });
+
+    it("ignores password accounts (providerId: credential) — nothing written", async () => {
+      const cfg = baseConfig();
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+
+      await databaseHooks!.account!.create!.after!(
+        makeAccount({ providerId: "credential", userId: "u-new", accessToken: undefined, accountId: "u-new" }),
+        dbHookCtx({ path: "/sign-up/email" }),
+      );
+
+      const cred = await credentialStore.get({ type: "user", id: "u-new" }, "github");
+      const calCred = await credentialStore.get({ type: "user", id: "u-new" }, "google_calendar");
+      expect(cred).toBeNull();
+      expect(calCred).toBeNull();
+    });
+
+    it("ignores social accounts with no access token", async () => {
+      const cfg = baseConfig();
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore });
+
+      await databaseHooks!.account!.create!.after!(
+        makeAccount({ providerId: "google", userId: "u-new", accessToken: undefined }),
+        dbHookCtx({ path: "/callback/google" }),
+      );
+
+      const cred = await credentialStore.get({ type: "user", id: "u-new" }, "google_calendar");
+      expect(cred).toBeNull();
+    });
+  });
+
+  describe("databaseHooks.user.create.after — instanceConfig team bind", () => {
+    function makeInstanceConfig(overrides: Partial<InstanceConfig> = {}): InstanceConfig {
+      return { version: 1, ...overrides };
+    }
+
+    it("inserts a team_members row when the new user's email is declared in a config team", async () => {
+      const cfg = baseConfig();
+      // Create the org and team row the provisioner will look up. The row
+      // carries `origin: "config"` because that is what the boot reconciler
+      // stamps on a declared team, and the bind writes config rows only.
+      const orgId = "org-team-test";
+      await db.insert(orgs).values({ id: orgId, name: "Team Test Org", createdAt: Date.now() });
+      await db
+        .insert(teams)
+        .values({ id: "team-platform", orgId, name: "Platform", origin: "config", createdAt: Date.now() });
+
+      const instanceConfig = makeInstanceConfig({
+        teams: [{ name: "Platform", members: [{ email: "member@example.com", role: "admin" }] }],
+      });
+
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore, instanceConfig });
+
+      const user = makeUser({ id: "u-member", email: "member@example.com", role: "member" });
+      await db.insert(users).values({ id: user.id, email: user.email, name: user.name, role: "member" });
+      await databaseHooks!.user!.create!.after!({ ...user }, dbHookCtx({ path: "/sign-up/email" }));
+
+      const rows = await db
+        .select()
+        .from(teamMembers)
+        .where(eq(teamMembers.userId, "u-member"));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ teamId: "team-platform", userId: "u-member", role: "admin" });
+    });
+
+    it("does not insert a team_members row when the new user's email is not declared", async () => {
+      const cfg = baseConfig();
+      const orgId = "org-team-test2";
+      await db.insert(orgs).values({ id: orgId, name: "Team Test Org 2", createdAt: Date.now() });
+      await db
+        .insert(teams)
+        .values({ id: "team-eng", orgId, name: "Engineering", origin: "config", createdAt: Date.now() });
+
+      const instanceConfig = makeInstanceConfig({
+        teams: [{ name: "Engineering", members: [{ email: "declared@example.com", role: "member" }] }],
+      });
+
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore, instanceConfig });
+
+      const user = makeUser({ id: "u-undeclared", email: "undeclared@example.com", role: "member" });
+      await db.insert(users).values({ id: user.id, email: user.email, name: user.name, role: "member" });
+      await databaseHooks!.user!.create!.after!({ ...user }, dbHookCtx({ path: "/sign-up/email" }));
+
+      const rows = await db
+        .select()
+        .from(teamMembers)
+        .where(eq(teamMembers.userId, "u-undeclared"));
+      expect(rows).toHaveLength(0);
+    });
+
+    it("does not bind to a same-named team the identity provider owns", async () => {
+      // The reconciler fails boot on this collision, so it can only exist
+      // between a config edit and the next restart. Until then the scope on
+      // the lookup is what stops the bind: writing here would add a member
+      // that the next group claim removes, once per login, forever.
+      const cfg = baseConfig();
+      const orgId = "org-team-test-idp";
+      await db.insert(orgs).values({ id: orgId, name: "Idp Collision Org", createdAt: Date.now() });
+      await db.insert(teams).values({
+        id: "team-mirror",
+        orgId,
+        name: "Platform",
+        origin: "idp",
+        externalId: "/platform",
+        createdAt: Date.now(),
+      });
+
+      const instanceConfig = makeInstanceConfig({
+        teams: [{ name: "Platform", members: [{ email: "member@example.com", role: "admin" }] }],
+      });
+
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore, instanceConfig });
+
+      const user = makeUser({ id: "u-collide", email: "member@example.com", role: "member" });
+      await db.insert(users).values({ id: user.id, email: user.email, name: user.name, role: "member" });
+      await databaseHooks!.user!.create!.after!({ ...user }, dbHookCtx({ path: "/sign-up/email" }));
+
+      const rows = await db.select().from(teamMembers).where(eq(teamMembers.userId, "u-collide"));
+      expect(rows).toHaveLength(0);
+    });
+
+    it("does not throw when a declared team is missing from the db", async () => {
+      const cfg = baseConfig();
+      // No team row created — team "Missing" does not exist in db.
+      const instanceConfig = makeInstanceConfig({
+        teams: [{ name: "Missing", members: [{ email: "member@example.com", role: "member" }] }],
+      });
+
+      const { databaseHooks } = buildAuthHooks({ db, cfg, credentialStore, instanceConfig });
+
+      const user = makeUser({ id: "u-missing-team", email: "member@example.com", role: "member" });
+      await db.insert(users).values({ id: user.id, email: user.email, name: user.name, role: "member" });
+      await expect(
+        databaseHooks!.user!.create!.after!({ ...user }, dbHookCtx({ path: "/sign-up/email" })),
+      ).resolves.not.toThrow();
+
+      // No team_members row written.
+      const rows = await db
+        .select()
+        .from(teamMembers)
+        .where(eq(teamMembers.userId, "u-missing-team"));
+      expect(rows).toHaveLength(0);
+    });
+  });
+
+  describe("provisionUser (team join eligibility)", () => {
+    const ssoUser = { id: "existing", email: "existing@x.test" };
+
+    function ssoConfig(): AuthConfig {
+      return baseConfig({
+        oidc: {
+          issuer: "https://idp.test/realms/valet",
+          clientId: "valet",
+          clientSecret: "shh",
+          name: "SSO",
+          domain: "idp.test",
+          teamClaim: "groups",
+          teamAssertedClaim: "groups_asserted",
+          teamAdminGroup: "admins",
+        },
+      });
+    }
+
+    async function seedIdpTeam(id: string, path: string) {
+      const org = await ensureOrg(db);
+      await db.insert(teams).values({
+        id,
+        orgId: org.id,
+        name: path.slice(1),
+        origin: "idp",
+        externalId: path,
+        createdAt: Date.now(),
+      });
+      return org.id;
+    }
+
+    async function eligibleIds() {
+      const rows = await db
+        .select({ teamId: teamJoinEligibilities.teamId })
+        .from(teamJoinEligibilities)
+        .where(eq(teamJoinEligibilities.userId, ssoUser.id));
+      return rows.map((row) => row.teamId).sort();
+    }
+
+    it("stores an eligible suggestion without adding membership", async () => {
+      await seedIdpTeam("team_platform", "/platform");
+      const { provisionUser } = buildAuthHooks({ db, cfg: ssoConfig(), credentialStore });
+
+      await provisionUser({
+        user: ssoUser,
+        userInfo: { groups: ["/platform"], groups_asserted: "true" },
+      });
+
+      expect(await eligibleIds()).toEqual(["team_platform"]);
+      expect(await db.select().from(teamMembers).where(eq(teamMembers.userId, ssoUser.id))).toEqual([]);
+    });
+
+    it("treats an admin subgroup as eligibility without granting admin", async () => {
+      await seedIdpTeam("team_platform", "/platform");
+      const { provisionUser } = buildAuthHooks({ db, cfg: ssoConfig(), credentialStore });
+
+      await provisionUser({
+        user: ssoUser,
+        userInfo: { groups: ["/platform/admins"], groups_asserted: "true" },
+      });
+
+      expect(await eligibleIds()).toEqual(["team_platform"]);
+      expect(await db.select().from(teamMembers).where(eq(teamMembers.userId, ssoUser.id))).toEqual([]);
+    });
+
+    it("rejects non-admin and deeper subgroup paths", async () => {
+      await seedIdpTeam("team_platform", "/platform");
+      const { provisionUser } = buildAuthHooks({ db, cfg: ssoConfig(), credentialStore });
+
+      await provisionUser({
+        user: ssoUser,
+        userInfo: {
+          groups: ["/platform/notadmins", "/platform/admins/deeper"],
+          groups_asserted: "true",
+        },
+      });
+
+      expect(await eligibleIds()).toEqual([]);
+    });
+
+    it("clears stale eligibility when the claim is absent", async () => {
+      await seedIdpTeam("team_platform", "/platform");
+      const { provisionUser } = buildAuthHooks({ db, cfg: ssoConfig(), credentialStore });
+      await provisionUser({
+        user: ssoUser,
+        userInfo: { groups: ["/platform"], groups_asserted: "true" },
+      });
+
+      await provisionUser({ user: ssoUser, userInfo: { email: ssoUser.email } });
+      expect(await eligibleIds()).toEqual([]);
+    });
+
+    it("clears stale eligibility when the asserted claim is empty", async () => {
+      await seedIdpTeam("team_platform", "/platform");
+      const { provisionUser } = buildAuthHooks({ db, cfg: ssoConfig(), credentialStore });
+      await provisionUser({
+        user: ssoUser,
+        userInfo: { groups: ["/platform"], groups_asserted: "true" },
+      });
+
+      await provisionUser({
+        user: ssoUser,
+        userInfo: { groups: [], groups_asserted: "true" },
+      });
+      expect(await eligibleIds()).toEqual([]);
+    });
+
+    it("does not create teams or change an existing membership", async () => {
+      await seedIdpTeam("team_platform", "/platform");
+      await db.insert(teamMembers).values({
+        teamId: "team_platform",
+        userId: ssoUser.id,
+        role: "admin",
+      });
+      const { provisionUser } = buildAuthHooks({ db, cfg: ssoConfig(), credentialStore });
+
+      await provisionUser({
+        user: ssoUser,
+        userInfo: { groups: ["/research"], groups_asserted: "true" },
+      });
+
+      expect(await db.select({ id: teams.id }).from(teams)).toEqual([{ id: "team_platform" }]);
+      expect(await db.select().from(teamMembers).where(eq(teamMembers.userId, ssoUser.id))).toEqual([
+        { teamId: "team_platform", userId: ssoUser.id, role: "admin" },
+      ]);
+    });
+
+    it("does nothing when no OIDC provider or org is configured", async () => {
+      const { provisionUser } = buildAuthHooks({ db, cfg: baseConfig(), credentialStore });
+      await provisionUser({
+        user: ssoUser,
+        userInfo: { groups: ["/platform"], groups_asserted: "true" },
+      });
+      expect(await db.select({ id: orgs.id }).from(orgs)).toEqual([]);
+      expect(await eligibleIds()).toEqual([]);
+    });
+
+    it("does not block sign-in when eligibility persistence fails", async () => {
+      await seedIdpTeam("team_platform", "/platform");
+      const { provisionUser } = buildAuthHooks({ db, cfg: ssoConfig(), credentialStore });
+      await db.execute(sql`DROP TABLE "team_join_eligibilities"`);
+
+      await expect(
+        provisionUser({
+          user: ssoUser,
+          userInfo: { groups: ["/platform"], groups_asserted: "true" },
+        }),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+});

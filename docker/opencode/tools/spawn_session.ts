@@ -48,7 +48,7 @@ export default tool({
     model: tool.schema
       .string()
       .optional()
-      .describe("Model ID for the child session to use (e.g. 'anthropic/claude-sonnet-4-5'). If not specified, inherits parent's model preferences."),
+      .describe("Model ID for the child session to use (e.g. 'anthropic/claude-sonnet-4-5-20250929'). If not specified, inherits parent's model preferences."),
     persona_id: tool.schema
       .string()
       .optional()
@@ -64,7 +64,7 @@ export default tool({
     }
 
     try {
-      const res = await fetch("http://127.0.0.1:9001/api/spawn-child", {
+      const res = await fetch("http://localhost:9000/api/spawn-child", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

@@ -10,9 +10,9 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./channels": {
-      "types": "./dist/channels/index.d.ts",
-      "import": "./dist/channels/index.js"
+    "./mcp": {
+      "types": "./dist/mcp/index.d.ts",
+      "import": "./dist/mcp/index.js"
     },
     "./meta": {
       "types": "./dist/meta.d.ts",
@@ -22,10 +22,6 @@
       "types": "./dist/ui/index.d.ts",
       "import": "./dist/ui/index.js"
     },
-    "./integrations": {
-      "types": "./dist/integrations/index.d.ts",
-      "import": "./dist/integrations/index.js"
-    },
     "./identity": {
       "types": "./dist/identity/index.d.ts",
       "import": "./dist/identity/index.js"
@@ -33,10 +29,6 @@
     "./repos": {
       "types": "./dist/repos/index.d.ts",
       "import": "./dist/repos/index.js"
-    },
-    "./analytics": {
-      "types": "./dist/analytics/index.d.ts",
-      "import": "./dist/analytics/index.js"
     }
   },
   "scripts": {
@@ -46,8 +38,9 @@
   },
   "dependencies": {
     "@toon-format/toon": "^2.1.0",
+    "@valet/engine": "workspace:*",
     "@valet/shared": "workspace:*",
-    "zod": "^3.22.4"
+    "typebox": "^1.1.24"
   },
   "peerDependencies": {
     "react": ">=18.0.0"
@@ -61,6 +54,6 @@
     "@types/react": "^19.0.0",
     "react": "^19.0.0",
     "typescript": "^5.3.3",
-    "vitest": "^4.1.8"
+    "vitest": "^4.0.18"
   }
 }

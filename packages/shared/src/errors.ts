@@ -14,8 +14,6 @@ export const ErrorCodes = {
 
   // Auth errors
   UNAUTHORIZED: 'UNAUTHORIZED',
-  AUTH_MISSING: 'AUTH_MISSING',
-  AUTH_INVALID: 'AUTH_INVALID',
   FORBIDDEN: 'FORBIDDEN',
   INVALID_TOKEN: 'INVALID_TOKEN',
   TOKEN_EXPIRED: 'TOKEN_EXPIRED',
@@ -37,6 +35,7 @@ export const ErrorCodes = {
   ENCRYPTION_ERROR: 'ENCRYPTION_ERROR',
 
   // General
+  CONFLICT: 'CONFLICT',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
   NOT_FOUND: 'NOT_FOUND',
   METHOD_NOT_ALLOWED: 'METHOD_NOT_ALLOWED',
@@ -75,57 +74,9 @@ export class NotFoundError extends ValetError {
 }
 
 export class UnauthorizedError extends ValetError {
-  constructor(message = 'Unauthorized', code: ErrorCode = ErrorCodes.UNAUTHORIZED) {
-    super(message, code, 401);
+  constructor(message = 'Unauthorized') {
+    super(message, ErrorCodes.UNAUTHORIZED, 401);
   }
-}
-
-/**
- * Codes that mean "the caller's identity itself is unknown/expired" — the
- * only 401s that should wipe local auth state and bounce the user to /login.
- * Deliberately excludes the generic `UNAUTHORIZED` default: route handlers
- * that throw `new UnauthorizedError('...')` without an explicit code express
- * a route-level authorization failure and must not log the user out. Those
- * should use `ForbiddenError` (403) or pass an explicit auth-tier code.
- */
-export const AUTH_FAILURE_CODES: readonly ErrorCode[] = [
-  ErrorCodes.AUTH_MISSING,
-  ErrorCodes.AUTH_INVALID,
-];
-
-export function isAuthFailureCode(code: string | undefined): boolean {
-  return typeof code === 'string' && (AUTH_FAILURE_CODES as readonly string[]).includes(code);
-}
-
-/**
- * Client-side decision: should a 401 response clear local auth state and
- * bounce to /login? Requires *evidence* the 401 came from the Valet app
- * itself, not from an intermediary (Cloudflare WAF interstitial HTML,
- * a text/plain "Unauthorized" from a proxy, etc.). Two cases clear:
- *
- *  1. `isAuthFailureCode(code)` — the auth middleware told us the
- *     identity is dead (AUTH_MISSING / AUTH_INVALID).
- *  2. `hasJsonBody` is true and the code is missing/empty (undefined,
- *     null, or ''): a bare 401 from a Valet response that shaped its
- *     body as JSON but didn't set a `code` field. `JSON.parse` can
- *     produce a literal `null` on the field, so we accept that too.
- *
- * If the response body was non-JSON (`hasJsonBody === false`), we
- * assume an intermediary served the 401 and leave auth state alone
- * so a CF WAF blip or edge failure can't log the user out mid-session.
- *
- * Explicit `UNAUTHORIZED` (route-level authorization denial) does NOT
- * clear — that's a route decision, not an identity failure.
- */
-export function shouldClearAuthOn401(opts: {
-  code: string | null | undefined;
-  hasJsonBody: boolean;
-}): boolean {
-  const { code, hasJsonBody } = opts;
-  if (typeof code === 'string' && isAuthFailureCode(code)) return true;
-  // Loose equality intentionally matches both null and undefined.
-  if (hasJsonBody && (code == null || code === '')) return true;
-  return false;
 }
 
 export class ForbiddenError extends ValetError {
@@ -143,6 +94,27 @@ export class ValidationError extends ValetError {
 export class RateLimitError extends ValetError {
   constructor(retryAfter?: number) {
     super('Rate limit exceeded', ErrorCodes.RATE_LIMIT_EXCEEDED, 429, { retryAfter });
+  }
+}
+
+/**
+ * A write refused because the workflow mirrors a file in a repository. The
+ * product never holds the edit, so there is no lost-edit case to resolve:
+ * the file is the source, and editing the file is the edit.
+ *
+ * The message names the file and the repository, because a person who
+ * reached this has the editor open and needs to know where to go.
+ */
+export class RepoOwnedWorkflowError extends ValetError {
+  constructor(
+    public readonly repoFullName: string,
+    public readonly upstreamPath: string
+  ) {
+    super(
+      `This workflow mirrors ${upstreamPath} in ${repoFullName} and cannot be changed here. Edit the file and push, or copy the workflow to get one you can edit.`,
+      ErrorCodes.CONFLICT,
+      409
+    );
   }
 }
 

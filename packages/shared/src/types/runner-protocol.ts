@@ -8,21 +8,6 @@
 
 import type { AvailableModels, DiffFile } from './index.js';
 
-/**
- * Metadata a mem-write may set. Mirrors `MemoryWriteMeta` in
- * `packages/worker/src/lib/db/memory-files.ts` — duplicated here because
- * `packages/shared` cannot depend on `packages/worker`. Keep in sync.
- */
-export interface MemoryWriteMeta {
-  type?: string;
-  description?: string;
-  tags?: string[];
-  resource?: string;
-  sensitivity?: 'private' | 'shareable';
-  origin?: string;
-  expires?: string; // '' clears; ISO or D1 form sets
-}
-
 // ─── Supporting Types ──────────────────────────────────────────────────────────
 
 /** File attachment metadata for prompt messages */
@@ -31,6 +16,44 @@ export interface PromptAttachment {
   mime: string;
   url: string;
   filename?: string;
+}
+
+/** Individual step in a workflow execution result */
+export interface WorkflowRunResultStep {
+  stepId: string;
+  status: string;
+  attempt?: number;
+  startedAt?: string;
+  completedAt?: string;
+  input?: unknown;
+  output?: unknown;
+  error?: string;
+}
+
+/** Envelope returned from workflow execution */
+export interface WorkflowRunResultEnvelope {
+  ok: boolean;
+  status: 'ok' | 'needs_approval' | 'cancelled' | 'failed';
+  executionId: string;
+  output?: Record<string, unknown>;
+  steps?: WorkflowRunResultStep[];
+  requiresApproval?: null | {
+    stepId: string;
+    prompt: string;
+    items: unknown[];
+    resumeToken: string;
+  };
+  error?: string | null;
+}
+
+/** Payload for dispatching workflow execution to runner */
+export interface WorkflowExecutionDispatchPayload {
+  kind: 'run' | 'resume';
+  executionId: string;
+  workflowHash?: string;
+  resumeToken?: string;
+  decision?: 'approve' | 'deny';
+  payload: Record<string, unknown>;
 }
 
 /** Tool call status values */
@@ -83,10 +106,6 @@ export type DOToRunnerMessage =
       channelType?: string;
       channelId?: string;
       threadId?: string;
-      /** W3C traceparent of the originating turn's Worker/DO span, injected at dispatch so the
-       *  runner can emit child spans on the same trace and the DO can parent the runner's reply
-       *  spans to it (see SessionAgentDO.sendPrompt / resolveTurnParent). */
-      traceparent?: string;
       /** Original channel info before thread normalization (e.g., slack:D123:threadTs).
        *  Used by the Runner for the [via ...] attribution prefix so the agent knows
        *  which external channel to reply to even when channelType is 'thread'. */
@@ -107,7 +126,7 @@ export type DOToRunnerMessage =
   | { type: 'diff'; requestId: string }
   | { type: 'review'; requestId: string }
   | { type: 'pong' }
-  | { type: 'spawn-child-result'; requestId: string; childSessionId?: string; parentThreadId?: string; error?: string }
+  | { type: 'spawn-child-result'; requestId: string; childSessionId?: string; error?: string }
   | { type: 'session-message-result'; requestId: string; success?: boolean; error?: string }
   | {
       type: 'session-messages-result';
@@ -151,24 +170,11 @@ export type DOToRunnerMessage =
   | { type: 'list-pull-requests-result'; requestId: string; pulls?: unknown[]; error?: string }
   | { type: 'inspect-pull-request-result'; requestId: string; data?: unknown; error?: string }
   | { type: 'terminate-child-result'; requestId: string; success?: boolean; error?: string }
-  | {
-      type: 'mem-read-result';
-      requestId: string;
-      file?: unknown;
-      files?: unknown[];
-      document?: string;
-      backlinks?: unknown[];
-      notices?: string[];
-      listing?: unknown[];
-      index?: string;
-      error?: string;
-    }
-  | { type: 'mem-write-result'; requestId: string; file?: unknown; warnings?: string[]; error?: string }
-  | { type: 'mem-move-result'; requestId: string; result?: unknown; error?: string }
-  | { type: 'mem-links-result'; requestId: string; neighbors?: unknown[][]; truncated?: boolean; error?: string }
+  | { type: 'mem-read-result'; requestId: string; file?: unknown; files?: unknown[]; error?: string }
+  | { type: 'mem-write-result'; requestId: string; file?: unknown; error?: string }
   | { type: 'mem-patch-result'; requestId: string; result?: unknown; error?: string }
-  | { type: 'mem-rm-result'; requestId: string; deleted?: number; inboundWarning?: string | null; error?: string }
-  | { type: 'mem-search-result'; requestId: string; results?: unknown[]; suppressedExpired?: number; error?: string }
+  | { type: 'mem-rm-result'; requestId: string; deleted?: number; error?: string }
+  | { type: 'mem-search-result'; requestId: string; results?: unknown[]; error?: string }
   | { type: 'list-personas-result'; requestId: string; personas?: unknown[]; error?: string }
   | { type: 'list-channels-result'; requestId: string; channels?: unknown[]; error?: string }
   | { type: 'get-session-status-result'; requestId: string; sessionStatus?: unknown; error?: string }
@@ -191,6 +197,19 @@ export type DOToRunnerMessage =
       ref?: string;
       error?: string;
     }
+  | { type: 'workflow-list-result'; requestId: string; workflows?: unknown[]; error?: string }
+  | {
+      type: 'workflow-sync-result';
+      requestId: string;
+      success?: boolean;
+      workflow?: unknown;
+      error?: string;
+    }
+  | { type: 'workflow-run-result'; requestId: string; execution?: unknown; error?: string }
+  | { type: 'workflow-executions-result'; requestId: string; executions?: unknown[]; error?: string }
+  | { type: 'workflow-api-result'; requestId: string; data?: unknown; error?: string }
+  | { type: 'trigger-api-result'; requestId: string; data?: unknown; error?: string }
+  | { type: 'execution-api-result'; requestId: string; data?: unknown; error?: string }
   | { type: 'mailbox-send-result'; requestId: string; messageId?: string; error?: string }
   | { type: 'mailbox-check-result'; requestId: string; messages?: unknown[]; error?: string }
   | { type: 'task-create-result'; requestId: string; task?: unknown; error?: string }
@@ -198,6 +217,13 @@ export type DOToRunnerMessage =
   | { type: 'task-update-result'; requestId: string; task?: unknown; error?: string }
   | { type: 'task-my-result'; requestId: string; tasks?: unknown[]; error?: string }
   | { type: 'channel-reply-result'; requestId: string; success?: boolean; error?: string }
+  | {
+      type: 'workflow-execute';
+      executionId: string;
+      model?: string;
+      modelPreferences?: string[];
+      payload: WorkflowExecutionDispatchPayload;
+    }
   | {
       type: 'list-tools-result';
       requestId: string;
@@ -291,6 +317,15 @@ export type DOToRunnerMessage =
 
 /** Messages sent from the Runner process to the SessionAgent DO */
 export type RunnerToDOMessage =
+  | {
+      type: 'workflow-chat-message';
+      role: 'user' | 'assistant' | 'system';
+      content: string;
+      parts?: Record<string, unknown>;
+      channelType?: string;
+      channelId?: string;
+      opencodeSessionId?: string;
+    }
   | { type: 'question'; messageId?: string; questionId: string; text: string; options?: string[] }
   | { type: 'image'; messageId?: string; data: string; mimeType: string; description: string }
   | { type: 'screenshot'; messageId?: string; data: string; description: string }
@@ -333,7 +368,7 @@ export type RunnerToDOMessage =
     }
   | { type: 'git-state'; branch?: string; baseBranch?: string; commitCount?: number }
   | { type: 'models'; models: AvailableModels }
-  | { type: 'aborted'; messageId?: string; channelType?: string; channelId?: string }
+  | { type: 'aborted' }
   | { type: 'wait-subscription'; reason?: string; sessionIds?: string[]; notifyOn?: string; statuses?: string[] }
   | { type: 'reverted'; messageIds: string[] }
   | { type: 'diff'; requestId: string; data: { files: DiffFile[] } }
@@ -394,26 +429,8 @@ export type RunnerToDOMessage =
       message?: string;
     }
   | { type: 'mem-read'; requestId: string; path?: string }
-  | {
-      type: 'mem-write';
-      requestId: string;
-      path: string;
-      // Optional: old runners omit these; create requires content, but
-      // metadata-only updates against an existing path may omit it.
-      content?: string;
-      meta?: MemoryWriteMeta;
-      threadId?: string;
-    }
-  | { type: 'mem-move'; requestId: string; from: string; to: string; threadId?: string }
-  | {
-      type: 'mem-links';
-      requestId: string;
-      path: string;
-      direction?: 'out' | 'in' | 'both';
-      depth?: 1 | 2 | 3;
-      includeJournal?: boolean;
-    }
-  | { type: 'mem-patch'; requestId: string; path: string; operations: unknown[]; threadId?: string }
+  | { type: 'mem-write'; requestId: string; path: string; content: string }
+  | { type: 'mem-patch'; requestId: string; path: string; operations: unknown[] }
   | { type: 'mem-rm'; requestId: string; path: string }
   | {
       type: 'mem-search';
@@ -421,7 +438,6 @@ export type RunnerToDOMessage =
       query: string;
       path?: string;
       limit?: number;
-      includeExpired?: boolean;
     }
   | { type: 'list-personas'; requestId: string }
   | { type: 'list-channels'; requestId: string }
@@ -442,6 +458,51 @@ export type RunnerToDOMessage =
       repoUrl?: string;
       path: string;
       ref?: string;
+    }
+  | { type: 'workflow-list'; requestId: string }
+  | {
+      type: 'workflow-sync';
+      requestId: string;
+      id?: string;
+      slug?: string;
+      name: string;
+      description?: string;
+      version?: string;
+      data: Record<string, unknown>;
+    }
+  | {
+      type: 'workflow-run';
+      requestId: string;
+      workflowId: string;
+      variables?: Record<string, unknown>;
+      repoUrl?: string;
+      branch?: string;
+      ref?: string;
+      sourceRepoFullName?: string;
+    }
+  | { type: 'workflow-executions'; requestId: string; workflowId?: string; limit?: number }
+  | {
+      type: 'workflow-api';
+      requestId: string;
+      action: string;
+      payload?: Record<string, unknown>;
+    }
+  | {
+      type: 'trigger-api';
+      requestId: string;
+      action: string;
+      payload?: Record<string, unknown>;
+    }
+  | {
+      type: 'execution-api';
+      requestId: string;
+      action: string;
+      payload?: Record<string, unknown>;
+    }
+  | {
+      type: 'workflow-execution-result';
+      executionId: string;
+      envelope: WorkflowRunResultEnvelope;
     }
   | {
       type: 'model-switched';
@@ -514,12 +575,6 @@ export type RunnerToDOMessage =
       toolId: string;
       params: Record<string, unknown>;
       summary?: string;
-      /** OpenCode session ID the calling agent is running in. Lets the DO
-       *  resolve the originating channel deterministically — without it the
-       *  DO has to guess via "most recent processing row" and routes
-       *  approvals to the wrong channel under cross-thread concurrent
-       *  dispatch (TKAI-65). */
-      opencodeSessionId?: string;
     }
   | {
       type: 'skill-api';
@@ -539,7 +594,7 @@ export type RunnerToDOMessage =
       action: string;
       payload?: Record<string, unknown>;
     }
-  | { type: 'child-session'; childSessionId: string; title?: string; threadId?: string }
+  | { type: 'child-session'; childSessionId: string; title?: string }
   | { type: 'title'; title: string }
   | { type: 'audio-transcript'; messageId: string; transcript: string }
   | {
@@ -592,28 +647,12 @@ export type RunnerToDOMessage =
   | { type: 'opencode-config-applied'; success: boolean; restarted: boolean; error?: string }
   | {
       type: 'usage-report';
-      // Absent when the usage has no owning turn — ephemeral-session usage is
-      // attributed to the session rather than to a turn.
-      turnId?: string;
-      // Present when the usage came from an ephemeral OpenCode session (a
-      // memory-flush fork or a review session) rather than the session's own
-      // conversation, so cost reporting can break it out as its own origin.
-      kind?: 'memory_flush' | 'review';
-      ephemeralSessionId?: string;
-      // Raw OpenCode token breakdown per message. Each entry mirrors the
-      // `tokens` shape OpenCode returns (input, output, reasoning, cache.read,
-      // cache.write). The DO persists each bucket verbatim into
-      // analytics_events; consumers compose billable totals as:
-      //   billable input  = inputTokens + cacheReadTokens + cacheWriteTokens
-      //   billable output = outputTokens + reasoningTokens
+      turnId: string;
       entries: Array<{
         ocMessageId: string;
         model: string;
         inputTokens: number;
         outputTokens: number;
-        cacheReadTokens: number;
-        cacheWriteTokens: number;
-        reasoningTokens: number;
       }>;
     }
   | {

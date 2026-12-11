@@ -1,19 +1,24 @@
 services:
-  opencode:
-    build: .
-    ports:
-      - "4096:4096"
+  # Local Keycloak for testing the auth-v2 OIDC/SSO path (make dev-keycloak).
+  # Imports the `valet` realm (client `valet` / secret `valet-dev-secret`,
+  # users alice@valet.test + bob@valet.test, password `password`).
+  # The realm also seeds the groups that drive Valet teams, and the client
+  # mappers that put them in the token — see docs/environment-variables.md.
+  # Keycloak imports a realm only when that realm is absent, so an edit to the
+  # realm file needs `make dev-keycloak-down && make dev-keycloak`.
+  # Admin console: http://localhost:8081 (admin / admin).
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.2
+    command: start-dev --import-realm
     environment:
-      - OPENCODE_SERVER_PASSWORD=${OPENCODE_SERVER_PASSWORD}
-      # LLM Providers - add keys for providers you want
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    ports:
+      - "8081:8080"
     volumes:
-      - ./workspaces:/workspace
-    restart: unless-stopped
+      - ./docker/keycloak:/opt/keycloak/data/import:ro
+    profiles:
+      - keycloak
 
   # Note: Worker runs via wrangler dev locally, not in Docker
   # This is because wrangler needs local D1/R2 emulation

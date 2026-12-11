@@ -71,10 +71,7 @@ This spec covers:
 | `channelId` | text | Channel-specific identifier |
 | `opencodeSessionId` | text | OpenCode session that produced this message |
 | `messageFormat` | text | Format identifier |
-| `createdAt` | text | ISO datetime for when the message happened |
-| `createdAtEpoch` | integer | Unix seconds from the SessionAgentDO local message store |
-
-`createdAt` is the semantic message timestamp, not D1 ingestion time. D1 replication must preserve the DO-local event time by writing `createdAt` from `createdAtEpoch` when present. Readers and pagination cursors compare against the same event time so delayed D1 backfills do not appear as new messages.
+| `createdAt` | text | ISO datetime |
 
 ### `session_threads` table
 
@@ -87,11 +84,6 @@ Tracks orchestrator conversation threads. `sessionId` identifies the owning sess
 | `opencodeSessionId` | text | Persisted OpenCode session bound to the thread |
 | `title` | text | Agent-generated thread title |
 | `status` | text NOT NULL | `active` or `archived` |
-| `originType` | text | Coarse display origin such as `web`, `slack`, or `automation` |
-| `originChannelType` | text | Original platform channel type when applicable |
-| `originChannelId` | text | Original platform channel id when applicable, e.g. raw Slack conversation id |
-| `originTriggerId` | text | Trigger id for orchestrator-targeted automation threads |
-| `originTriggerType` | text | Trigger type for automation threads, e.g. `manual` or `schedule` |
 | `messageCount` | integer | Message count for sidebar/UI |
 | `summaryAdditions` | integer | Git diff summary additions |
 | `summaryDeletions` | integer | Git diff summary deletions |
@@ -198,8 +190,7 @@ RUNNING ───────────────> HIBERNATING    (user requ
 
 HIBERNATING ───────────> HIBERNATED     (snapshot completed)
             ───────────> TERMINATED     (sandbox already exited; 409 from Modal)
-            ───────────> TERMINATED     (snapshot failed; sandbox terminated without snapshot)
-            ───────────> ERROR          (unexpected hibernation failure)
+            ───────────> ERROR          (snapshot failed)
 
 HIBERNATED ────────────> RESTORING      (wake request, or auto-wake when prompt arrives)
            ────────────> TERMINATED     (stop called while hibernated)
@@ -232,8 +223,6 @@ Status exists in two places:
 2. **DO SQLite** (`state` table): Authoritative for live state. Used by real-time operations within the DO.
 
 Status is synced from DO to D1 at transition points via `updateSessionStatus()` calls, but this is best-effort (failures are caught and logged). The `getSessionWithStatus()` service function resolves conflicts by treating D1 as authoritative for terminal states (`terminated`, `archived`, `error`).
-
-The DO state also stores transient sandbox timing keys. `sandboxStartedAt` records when the current live Modal sandbox was accepted from create/restore/start input; it is cleared on hibernate, refresh, stop, and new lifecycle initialization. It is used only for runtime diagnostics, not billing.
 
 ### Derived Runtime State
 
@@ -340,7 +329,7 @@ Client connects via `GET /api/sessions/:id/ws?role=client&userId={userId}&token=
 | `git-state` | Branch/commit updates |
 | `pr-created` | PR creation notification |
 | `files-changed` | File modification list |
-| `child-session` | Child session spawned; includes `threadId` for orchestrator-thread spawns so the web UI only renders the child card in the originating thread |
+| `child-session` | Child session spawned |
 | `title` | Session title update |
 | `audit_log` | Audit log entry |
 | `diff` | Git diff result |
@@ -392,15 +381,11 @@ Three queue modes determine how prompts are processed:
 1. Abort current work — clear queued prompts, send abort to runner.
 2. Then handle as `followup`.
 
-For orchestrator sessions, steer is scoped by thread/channel. A requested `steer` mode only aborts when the target `thread:<threadId>` or channel is already busy. If another web, Slack, or Telegram thread is busy or waiting on a question, the new prompt is treated as `followup` so parallel thread dispatch is not clobbered by an unrelated channel-scoped abort.
-
 **`collect` (batching):**
 1. Accumulate messages into a collect buffer.
 2. Debounce timer (default 3000ms) flushes buffer as single combined prompt.
 
 **Queue lifecycle:** `queued` -> `processing` -> `completed` (then pruned).
-
-Queued user prompts are single-slot replaceable by default: a newly queued followup withdraws the oldest queued user prompt that is still marked replaceable. Internal dispatches that require independent delivery, such as scheduled orchestrator prompts with fresh-thread routing and queued steer prompts, mark their queue rows as non-replaceable. Non-replaceable rows are protected from implicit followup replacement but can still be removed by explicit queue clear/withdraw actions. Dispatch order is `priority DESC, created_at ASC`; fresh-thread scheduled prompts use normal priority so separate threads are delivered FIFO without jumping ahead of existing queued work.
 
 **Recovery mechanisms:**
 - Runner disconnect: all `processing` entries revert to `queued`.
@@ -427,14 +412,12 @@ For orchestrator sessions, thread identity is durable across sandbox hibernation
 
 For orchestrator sessions, both modes read across all of the user's orchestrator session rows so historical threads survive orchestrator rotation. The Thread History UI uses page-number pagination with a fixed page size of 30 threads.
 
-Thread list responses return origin metadata (`originType`, `originChannelType`, `originChannelId`, `originTriggerId`, `originTriggerType`) separately from legacy channel routing metadata (`channelType`, `channelId`). Sidebar and list consumers group by origin metadata first and fall back to legacy `channelType`/`channelId` only for historical rows without origin fields.
-
 ### Prompt Completion
 
 1. Runner sends `complete` message.
 2. DO marks all `processing` entries as `completed`, prunes them.
 3. `sendNextQueuedPrompt()`: if more queued work, dispatch next (FIFO); otherwise set `runnerBusy=false`.
-4. Flush messages to D1 in background, preserving each DO-local message timestamp (`createdAtEpoch`) as the D1 message `createdAt`.
+4. Flush messages to D1 in background.
 
 ### Hibernation
 
@@ -443,10 +426,9 @@ Thread list responses return origin metadata (`originType`, `originChannelType`,
 3. Set status to `hibernating`, sync to D1.
 4. POST to Modal backend's `/hibernate-session` (snapshots filesystem, terminates sandbox).
 5. Special case: if sandbox already exited (409 from Modal), set status to `terminated`.
-6. Special case: if snapshot creation fails (503 from Modal backend, or a recognized Modal snapshot timeout/error), explicitly terminate the sandbox and route through `handleStop('snapshot_failed')` so the session ends as `terminated` instead of remaining in `error`.
-7. On success: store `snapshotImageId`, clear sandbox info, set status to `hibernated`.
-8. Revert any `processing` prompts to `queued`.
-9. **Auto-wake**: if prompts arrived during hibernation, immediately trigger wake.
+6. On success: store `snapshotImageId`, clear sandbox info, set status to `hibernated`.
+7. Revert any `processing` prompts to `queued`.
+8. **Auto-wake**: if prompts arrived during hibernation, immediately trigger wake.
 
 ### Wake/Restore
 
@@ -478,12 +460,12 @@ Implemented via the DO's alarm handler:
 ### Question/Answer Flow
 
 1. Runner sends `question` message with `questionId`, `text`, optional `options`.
-2. DO resolves the originating prompt channel from `prompt_queue`, stores the prompt in `interactive_prompts` with status `pending`, and persists the origin in `context.channelType` / `context.channelId`.
-3. DO broadcasts an `interactive_prompt` event to clients, sends channel-native prompts where supported, and sets the expiry alarm.
-4. Client sends `answer` with `questionId` and `answer` text, or the session owner sends a normal message in the same origin channel while the question is pending. Same-channel messages include `web:default`; they resolve the pending question instead of dispatching a fresh prompt.
-5. DO validates the prompt is still `pending`, claims it as `resolving`, forwards `{ type: 'answer', questionId, answer }` to the runner, broadcasts `interactive_prompt_resolved`, and deletes the prompt row.
-6. Runner matches `questionId` to the OpenCode question request and posts the answer to OpenCode. Question answers do not depend on the runner's current prompt cursor; permission answers still use the active OpenCode session.
-7. Expired questions: alarm deletes the prompt, broadcasts `interactive_prompt_expired`, and sends `'__expired__'` to runner.
+2. DO stores in `questions` table with status `pending`.
+3. DO broadcasts `question` event to all clients, optionally sets expiry alarm.
+4. Client sends `answer` with `questionId` and `answer` text.
+5. DO validates question is still `pending`, updates to `answered`.
+6. DO forwards answer to runner, broadcasts `questionAnswered` status.
+7. Expired questions: alarm marks as `expired`, sends `'__expired__'` to runner.
 
 ## Edge Cases & Failure Modes
 
@@ -495,17 +477,9 @@ D1 and DO can disagree on status (e.g., DO hibernated but D1 still shows `runnin
 
 All `processing` prompts revert to `queued`. When a new runner connects and signals `idle`, the queue drains automatically.
 
-### Sandbox Loss Near Modal Hard Timeout
-
-If runner loss becomes `sandbox_lost` and the current sandbox age is near Modal's 24-hour hard timeout, SessionAgent DO logs a loud `console.error` and records a `session.recovery` analytics event with summary `modal_sandbox_hard_timeout_edge`. Recovery still proceeds normally; the event exists to prove the unlikely max-lifetime edge case if it ever happens.
-
 ### Sandbox Exit During Hibernation
 
-If the sandbox already exited before the hibernate call (for example manual termination, max lifetime, or another Modal-side stop), Modal returns 409. The DO sets status to `terminated` directly, bypassing the normal stop flow (skips parent notification, child cascade, and audit logging).
-
-### Snapshot Failure During Hibernation
-
-If Modal cannot create the snapshot image (for example, image creation times out), the backend returns a structured snapshot failure. The DO treats this as non-recoverable hibernation failure, terminates the sandbox, and records the session as `terminated` with reason `snapshot_failed`. Unknown hibernation failures still move the session to `error`.
+If the sandbox self-terminated (idle timeout) before the hibernate call, Modal returns 409. The DO sets status to `terminated` directly, bypassing the normal stop flow (skips parent notification, child cascade, and audit logging).
 
 ### Concurrent Wake Requests
 
@@ -545,8 +519,6 @@ Active sessions (`initializing`, `running`, `idle`, `restoring`) are counted per
 - **collaborator**: send messages, clear queue, hibernate, wake, delete tunnels
 - **owner**: terminate, update title, manage participants, manage share links, delete
 
-Live workspace file browser routes under `/api/files/{find,search,read,list}` accept a `sessionId` query parameter. They resolve the `orchestrator` alias the same way `/api/sessions/:id` routes do, require viewer access on the resolved session, and proxy to the session DO/OpenCode file endpoints.
-
 ## Implementation Status
 
 ### Fully Implemented
@@ -564,7 +536,6 @@ Live workspace file browser routes under `/api/files/{find,search,read,list}` ac
 - Concurrency limits
 - Channel system (web, telegram, etc.)
 - Child session spawning and cascade termination
-- Thread-scoped child session cards for orchestrator threads
 - Model discovery, preferences, and failover
 - Persona support
 - Same-thread orchestrator resume with persisted OpenCode session reuse

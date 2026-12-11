@@ -1,0 +1,44 @@
+{
+  "name": "@valet/eval",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "start": "tsx src/cli.ts",
+    "import:martian": "tsx src/martian-import.ts",
+    "import:trial": "tsx src/trial-import.ts",
+    "import:swr": "tsx src/swr-import.ts",
+    "review-outcomes": "tsx src/review-outcomes.ts",
+    "review-compare": "tsx src/review-compare.ts",
+    "pack-snapshot": "tsx src/pack-snapshot.ts",
+    "review-misses": "tsx src/review-misses.ts"
+  },
+  "dependencies": {
+    "@valet/api": "workspace:*",
+    "@valet/engine": "workspace:*",
+    "@valet/plugin-pr-review": "workspace:*",
+    "@valet/sandbox-docker": "workspace:*",
+    "@valet/sandbox-local": "workspace:*",
+    "@valet/shared": "workspace:*",
+    "typebox": "^1.3.7",
+    "yaml": "^2.9.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.5.2",
+    "@types/node": "^20.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.3.3",
+    "vitest": "^4.0.18"
+  }
+}

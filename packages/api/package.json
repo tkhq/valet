@@ -1,0 +1,154 @@
+{
+  "name": "@valet/api",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "main": "./src/main.ts",
+  "exports": {
+    ".": {
+      "types": "./src/main.ts",
+      "import": "./src/main.ts"
+    },
+    "./wire": {
+      "types": "./src/wire/types.ts",
+      "import": "./src/wire/types.ts"
+    },
+    "./memory-links": {
+      "types": "./src/lib/memory-links.ts",
+      "import": "./src/lib/memory-links.ts"
+    },
+    "./widgets": {
+      "types": "./src/widgets/catalog.ts",
+      "import": "./src/widgets/catalog.ts"
+    },
+    "./service-display-name": {
+      "types": "./src/lib/service-display-name.ts",
+      "import": "./src/lib/service-display-name.ts"
+    },
+    "./plugins": {
+      "types": "./src/plugins/registry.gen.ts",
+      "import": "./src/plugins/registry.gen.ts"
+    },
+    "./eval-flagged": {
+      "types": "./src/lib/eval-flagged.ts",
+      "import": "./src/lib/eval-flagged.ts"
+    },
+    "./eval-connections": {
+      "types": "./src/lib/eval-connections.ts",
+      "import": "./src/lib/eval-connections.ts"
+    },
+    "./eval-workflows": {
+      "types": "./src/lib/eval-workflows.ts",
+      "import": "./src/lib/eval-workflows.ts"
+    },
+    "./app": {
+      "types": "./src/app.ts",
+      "import": "./src/app.ts"
+    },
+    "./providers-node": {
+      "types": "./src/providers/node.ts",
+      "import": "./src/providers/node.ts"
+    }
+  },
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "tsx src/main.ts",
+    "build:assets": "node build/copy-assets.mjs",
+    "build:bundle": "node build.mjs",
+    "build": "pnpm run build:assets && pnpm run build:bundle",
+    "build:tar": "node build/make-assets-tar.mjs",
+    "build:binary": "pnpm run build:assets && pnpm run build:bundle && pnpm run build:tar && node build/compile-binary.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "db:generate": "drizzle-kit generate",
+    "smoke:session": "tsx scripts/smoke-session.ts",
+    "smoke:orchestrator": "tsx scripts/smoke-orchestrator.ts"
+  },
+  "dependencies": {
+    "@1password/sdk": "^0.4.1",
+    "@aws-sdk/client-bedrock": "3.1127.0",
+    "@better-auth/api-key": "1.6.23",
+    "@better-auth/sso": "1.6.23",
+    "@earendil-works/pi-agent-core": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "@electric-sql/pglite": "^0.5.0",
+    "@firecrawl/pdf-inspector": "^1.17.0",
+    "@hono/node-server": "^1.13.0",
+    "@hono/node-ws": "^1.0.0",
+    "@json-render/core": "0.21.1",
+    "@json-render/react": "0.21.1",
+    "@kubernetes/client-node": "^1.4.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@opentelemetry/api": "^1.9.1",
+    "@opentelemetry/exporter-metrics-otlp-http": "^0.221.0",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.221.0",
+    "@opentelemetry/resources": "^2.10.0",
+    "@opentelemetry/sdk-metrics": "^2.10.0",
+    "@opentelemetry/sdk-trace-node": "^2.10.0",
+    "@turnkey/sdk-server": "8.9.0",
+    "@valet/engine": "workspace:*",
+    "@valet/plugin-assistants": "workspace:*",
+    "@valet/plugin-browser": "workspace:*",
+    "@valet/plugin-cloudflare": "workspace:*",
+    "@valet/plugin-deepwiki": "workspace:*",
+    "@valet/plugin-github": "workspace:*",
+    "@valet/plugin-gmail": "workspace:*",
+    "@valet/plugin-google-calendar": "workspace:*",
+    "@valet/plugin-google-workspace": "workspace:*",
+    "@valet/plugin-linear": "workspace:*",
+    "@valet/plugin-memory": "workspace:*",
+    "@valet/plugin-native-documents": "workspace:*",
+    "@valet/plugin-notion": "workspace:*",
+    "@valet/plugin-openai": "workspace:*",
+    "@valet/plugin-sandbox-tunnels": "workspace:*",
+    "@valet/plugin-pr-review": "workspace:*",
+    "@valet/plugin-security": "workspace:*",
+    "@valet/plugin-sentry": "workspace:*",
+    "@valet/plugin-slack": "workspace:*",
+    "@valet/plugin-slack-user": "workspace:*",
+    "@valet/plugin-stripe": "workspace:*",
+    "@valet/plugin-telegram": "workspace:*",
+    "@valet/plugin-turnkey": "workspace:*",
+    "@valet/plugin-typefully": "workspace:*",
+    "@valet/plugin-valet": "workspace:*",
+    "@valet/plugin-workflows": "workspace:*",
+    "@valet/sandbox-docker": "workspace:*",
+    "@valet/sandbox-gateway": "workspace:*",
+    "@valet/sandbox-kubernetes": "workspace:*",
+    "@valet/sandbox-local": "workspace:*",
+    "@valet/sdk": "workspace:*",
+    "@valet/shared": "workspace:*",
+    "@valet/store-postgres": "workspace:*",
+    "@valet/workflow": "workspace:*",
+    "better-auth": "1.6.23",
+    "cron-parser": "^5.7.0",
+    "drizzle-orm": "^0.45.2",
+    "hono": "^4.3.0",
+    "jsonc-parser": "3.3.1",
+    "marked": "^18.0.11",
+    "parse5": "7.3.0",
+    "pg": "^8.22.0",
+    "saxes": "^6.0.0",
+    "sharp": "0.34.5",
+    "tsx": "^4.0.0",
+    "typebox": "^1.1.24",
+    "undici": "7.30.1",
+    "ws": "^8.18.0",
+    "yaml": "^2.9.0",
+    "yauzl": "^3.4.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@opentelemetry/context-async-hooks": "^2.10.0",
+    "@opentelemetry/sdk-trace-base": "^2.10.0",
+    "@toon-format/toon": "^2.1.0",
+    "@types/node": "^20.0.0",
+    "@types/pg": "^8.20.0",
+    "@types/ws": "^8.18.1",
+    "@types/yauzl": "^3.4.0",
+    "drizzle-kit": "^0.31.9",
+    "esbuild": "^0.28.1",
+    "typescript": "^5.3.3",
+    "vitest": "^4.0.18"
+  }
+}

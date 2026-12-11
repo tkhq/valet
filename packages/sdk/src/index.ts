@@ -1,17 +1,11 @@
-// Channel transport types (backend contract)
-export * from './channels/index.js';
-
-// Integration types (action/trigger/sync contracts)
-export * from './integrations/index.js';
-
 // Channel metadata (display info, capabilities — usable by both backend and frontend)
 export * from './meta.js';
 
 // MCP client infrastructure (for MCP-backed action sources)
-export { McpClient } from './mcp/client.js';
-export { McpActionSource } from './mcp/action-source.js';
-export type { McpActionSourceOptions } from './mcp/action-source.js';
+export { McpClient, McpHttpError } from './mcp/client.js';
 export type { McpTool, McpToolResult } from './mcp/types.js';
+export { mcpActionPlugin } from './mcp/action-plugin.js';
+export type { McpActionPluginOptions } from './mcp/action-plugin.js';
 
 // MCP OAuth (dynamic client registration + PKCE)
 export {
@@ -20,11 +14,12 @@ export {
   generatePkceChallenge,
   buildAuthorizationUrl,
   exchangeCodePkce,
-  exchangeCodeWithClientCredentials,
   refreshTokenPkce,
-  refreshTokenWithClientCredentials,
+  OAuthTokenError,
+  retryAfterMs,
 } from './mcp/oauth.js';
-export type { AuthServerMetadata, RegisteredClient, TokenResponse, TokenEndpointAuthMethod } from './mcp/oauth.js';
+export type { AuthServerMetadata, RegisteredClient, TokenResponse } from './mcp/oauth.js';
 
 // NOTE: React UI components are exported from '@valet/sdk/ui'
 // to avoid pulling React into backend bundles.
+export type { BrowserPolicyService, BrowserSettings, BrowserGrant } from '@valet/shared';
