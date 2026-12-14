@@ -2,38 +2,17 @@ import { tool } from "@opencode-ai/plugin"
 
 export default tool({
   description:
-    "Delete an agent persona by ID or name. Only personas you created can be deleted (unless you are an admin). " +
+    "Delete an agent persona. Only personas you created can be deleted (unless you are an admin). " +
     "This also removes all associated files, skill attachments, and tool configurations.",
   args: {
-    id: tool.schema.string().optional().describe("Persona ID to delete"),
-    name: tool.schema.string().optional().describe("Persona name to delete (used if id not provided)"),
+    id: tool.schema.string().describe("Persona ID to delete"),
   },
   async execute(args) {
-    if (!args.id && !args.name) return "Error: id or name is required"
+    if (!args.id) return "Error: id is required"
 
     try {
-      let personaId = args.id
-
-      // Resolve name to ID if needed
-      if (!personaId && args.name) {
-        const listRes = await fetch("http://127.0.0.1:9001/api/personas")
-        if (!listRes.ok) {
-          return `Failed to list personas: ${await listRes.text()}`
-        }
-        const listData = (await listRes.json()) as {
-          personas: Array<{ id: string; name: string }>
-        }
-        const match = listData.personas.find(
-          (p) => p.name.toLowerCase() === args.name!.toLowerCase()
-        )
-        if (!match) {
-          return `No persona found with name "${args.name}"`
-        }
-        personaId = match.id
-      }
-
       const res = await fetch(
-        `http://127.0.0.1:9001/api/personas/${personaId}`,
+        `http://localhost:9000/api/personas/${args.id}`,
         {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },

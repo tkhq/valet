@@ -1,0 +1,195 @@
+[
+  {
+    "name": "a conversation binding wins over a claim and the policy (follow)",
+    "input": {
+      "rule": { "id": "rule-1", "kind": "subscription", "name": "CI alerts", "policy": { "mode": "own" } },
+      "event": { "deliveryId": "del-1", "naturalSubject": null, "conversational": true },
+      "binding": { "sessionId": "sess-bind", "threadId": "thread-bind", "via": "follow" },
+      "claim": { "sessionId": "sess-claim", "threadId": "thread-claim", "waiterId": "wk-1" }
+    },
+    "expected": { "kind": "target", "sessionId": "sess-bind", "threadId": "thread-bind", "reason": "conversation_follow" }
+  },
+  {
+    "name": "a conversation binding wins over a claim and the policy (pull request)",
+    "input": {
+      "rule": { "id": "rule-2", "kind": "subscription", "name": "PR reviews", "policy": { "mode": "new" } },
+      "event": { "deliveryId": "del-2", "naturalSubject": null, "conversational": true },
+      "binding": { "sessionId": "sess-pr", "threadId": "thread-pr", "via": "pull_request" },
+      "claim": { "sessionId": "sess-claim2", "threadId": "thread-claim2", "waiterId": "wk-2" }
+    },
+    "expected": { "kind": "target", "sessionId": "sess-pr", "threadId": "thread-pr", "reason": "conversation_pull_request" }
+  },
+  {
+    "name": "a claim on an ambient event skips with the claiming thread's id",
+    "input": {
+      "rule": { "id": "rule-3", "kind": "subscription", "name": "Linear updates", "policy": { "mode": "own" } },
+      "event": { "deliveryId": "del-3", "naturalSubject": null, "conversational": false },
+      "binding": null,
+      "claim": { "sessionId": "sess-tri", "threadId": "thread-tri", "waiterId": "wk-3" }
+    },
+    "expected": { "kind": "skip", "reason": "claimed by thread thread-tri" }
+  },
+  {
+    "name": "a claim on a conversational event redirects the delivery to the claiming thread",
+    "input": {
+      "rule": { "id": "rule-4", "kind": "subscription", "name": "Slack messages", "policy": { "mode": "subject" } },
+      "event": {
+        "deliveryId": "del-4",
+        "naturalSubject": { "subject": "slack:T001/C900", "label": "#incidents" },
+        "conversational": true
+      },
+      "binding": null,
+      "claim": { "sessionId": "sess-inc", "threadId": "thread-inc", "waiterId": "wk-4" }
+    },
+    "expected": { "kind": "target", "sessionId": "sess-inc", "threadId": "thread-inc", "reason": "claim_redirect" }
+  },
+  {
+    "name": "policy new on a subscription keys by the rule and the delivery, with no seeded title",
+    "input": {
+      "rule": { "id": "rule-5", "kind": "subscription", "name": "CI failures", "policy": { "mode": "new" } },
+      "event": {
+        "deliveryId": "del-5",
+        "naturalSubject": null,
+        "conversational": false
+      },
+      "binding": null,
+      "claim": null
+    },
+    "expected": {
+      "kind": "key",
+      "key": "sub:rule-5:del-5",
+      "reason": "policy_new"
+    }
+  },
+  {
+    "name": "policy new on a schedule keys by the rule and the fire time, with no seeded title",
+    "input": {
+      "rule": { "id": "sched-1", "kind": "schedule", "name": "Morning summary", "policy": { "mode": "new" } },
+      "binding": null,
+      "claim": null,
+      "fireAt": 1792161000000
+    },
+    "expected": {
+      "kind": "key",
+      "key": "schedule:sched-1:1792161000000",
+      "reason": "policy_new"
+    }
+  },
+  {
+    "name": "policy subject with a natural subject keys and titles by it",
+    "input": {
+      "rule": { "id": "rule-9", "kind": "subscription", "name": "PR reviews grouped", "policy": { "mode": "subject" } },
+      "event": {
+        "deliveryId": "del-9",
+        "naturalSubject": { "subject": "github:acme/api#12", "label": "acme/api#12" },
+        "conversational": false
+      },
+      "binding": null,
+      "claim": null
+    },
+    "expected": { "kind": "key", "key": "subject:github:acme/api#12", "title": "acme/api#12", "reason": "policy_subject" }
+  },
+  {
+    "name": "policy subject with no natural subject falls back to own and notes it",
+    "input": {
+      "rule": { "id": "rule-10", "kind": "subscription", "name": "Channel watch", "policy": { "mode": "subject" } },
+      "event": { "deliveryId": "del-10", "naturalSubject": null, "conversational": false },
+      "binding": null,
+      "claim": null
+    },
+    "expected": {
+      "kind": "key",
+      "key": "sub:rule-10",
+      "title": "Channel watch",
+      "reason": "policy_own",
+      "note": "subject mode with no natural subject"
+    }
+  },
+  {
+    "name": "policy own on a subscription keys by the rule, titled by the rule name",
+    "input": {
+      "rule": { "id": "rule-11", "kind": "subscription", "name": "ENG triage", "policy": { "mode": "own" } },
+      "event": { "deliveryId": "del-11", "naturalSubject": null, "conversational": false },
+      "binding": null,
+      "claim": null
+    },
+    "expected": { "kind": "key", "key": "sub:rule-11", "title": "ENG triage", "reason": "policy_own" }
+  },
+  {
+    "name": "policy own on a schedule keys by the rule, titled by the schedule name",
+    "input": {
+      "rule": { "id": "sched-2", "kind": "schedule", "name": "Evening digest", "policy": { "mode": "own" } },
+      "binding": null,
+      "claim": null
+    },
+    "expected": { "kind": "key", "key": "schedule:sched-2", "title": "Evening digest", "reason": "policy_own" }
+  },
+  {
+    "name": "policy existing targets the pinned thread unchanged",
+    "input": {
+      "rule": {
+        "id": "rule-13",
+        "kind": "subscription",
+        "name": "Platform CI",
+        "policy": { "mode": "existing", "sessionId": "sess-fixed", "threadId": "thread-fixed" }
+      },
+      "event": { "deliveryId": "del-13", "naturalSubject": null, "conversational": false },
+      "binding": null,
+      "claim": null
+    },
+    "expected": { "kind": "target", "sessionId": "sess-fixed", "threadId": "thread-fixed", "reason": "policy_existing" }
+  },
+  {
+    "name": "policy existing on a schedule rule targets the pinned thread unchanged",
+    "input": {
+      "rule": {
+        "id": "sched-3",
+        "kind": "schedule",
+        "name": "Weekly digest",
+        "policy": { "mode": "existing", "sessionId": "sess-sched-fixed", "threadId": "thread-sched-fixed" }
+      },
+      "binding": null,
+      "claim": null
+    },
+    "expected": { "kind": "target", "sessionId": "sess-sched-fixed", "threadId": "thread-sched-fixed", "reason": "policy_existing" }
+  },
+  {
+    "name": "a claim paired with a schedule (no event) skips, reachable only by type",
+    "input": {
+      "rule": { "id": "sched-4", "kind": "schedule", "name": "No-event claim", "policy": { "mode": "own" } },
+      "binding": null,
+      "claim": { "sessionId": "sess-sched-claim", "threadId": "thread-sched-claim", "waiterId": "wk-5" }
+    },
+    "expected": { "kind": "skip", "reason": "claimed by thread thread-sched-claim" }
+  },
+  {
+    "name": "policy new on a channel conversation keys by the rule and the conversation: the root message",
+    "input": {
+      "rule": { "id": "rule-msg", "kind": "subscription", "name": "Deploy questions", "policy": { "mode": "new" } },
+      "event": { "deliveryId": "del-root", "conversationKey": "slack:C1:1712345678.000100", "naturalSubject": null, "conversational": true },
+      "binding": null,
+      "claim": null
+    },
+    "expected": { "kind": "key", "key": "sub:rule-msg:slack:C1:1712345678.000100", "reason": "policy_new" }
+  },
+  {
+    "name": "policy new keys a reply in the same Slack thread to the root's key",
+    "input": {
+      "rule": { "id": "rule-msg", "kind": "subscription", "name": "Deploy questions", "policy": { "mode": "new" } },
+      "event": { "deliveryId": "del-reply", "conversationKey": "slack:C1:1712345678.000100", "naturalSubject": null, "conversational": true },
+      "binding": null,
+      "claim": null
+    },
+    "expected": { "kind": "key", "key": "sub:rule-msg:slack:C1:1712345678.000100", "reason": "policy_new" }
+  },
+  {
+    "name": "a conversation binding still wins over a new policy with a conversation key",
+    "input": {
+      "rule": { "id": "rule-msg", "kind": "subscription", "name": "Deploy questions", "policy": { "mode": "new" } },
+      "event": { "deliveryId": "del-bound", "conversationKey": "slack:C1:1712345678.000100", "naturalSubject": null, "conversational": true },
+      "binding": { "sessionId": "sess-f", "threadId": "thread-f", "via": "follow" },
+      "claim": null
+    },
+    "expected": { "kind": "target", "sessionId": "sess-f", "threadId": "thread-f", "reason": "conversation_follow" }
+  }
+]

@@ -1,48 +1,26 @@
+import { createHash } from 'node:crypto';
 import type { McpTool, McpToolResult, JsonRpcRequest, JsonRpcResponse } from './types.js';
 
-const LATEST_MCP_PROTOCOL_VERSION = '2025-11-25';
-const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2025-06-18', '2025-11-25']);
+/**
+ * Thrown by `McpClient` for a non-OK HTTP response from the MCP server. The
+ * `status` field lets a caller (`authRejectionMessage` in `action-plugin.ts`)
+ * detect a credential rejection (401/403) without re-parsing the message
+ * text — a server-controlled response body can otherwise contain a string
+ * like "upstream returned HTTP 401" and get misclassified by a text match.
+ * `message` keeps the exact text callers and tests already depend on.
+ */
+export class McpHttpError extends Error {
+  readonly status: number;
+  /** The response's `WWW-Authenticate` header, when present. A 403 with
+   * `error="insufficient_scope"` names the scopes the call needs. */
+  readonly wwwAuthenticate?: string;
 
-const PROTECTED_ADDITIONAL_HEADERS = new Set([
-  'authorization',
-  'content-type',
-  'accept',
-  'mcp-session-id',
-  'mcp-protocol-version',
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-  'host',
-  'content-length',
-  'cookie',
-  'date',
-  'dnt',
-  'expect',
-  'origin',
-  'referer',
-  'accept-charset',
-  'accept-encoding',
-  'access-control-request-headers',
-  'access-control-request-method',
-  'permissions-policy',
-]);
-
-const HTTP_FIELD_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-
-export interface McpClientOptions {
-  url: string;
-  serviceName: string;
-  authQueryParam?: string;
-  tokenAuthHeader?: { name: string; prefix?: string | null };
-  additionalHeaders?: Record<string, string>;
-  staticAuthHeader?: { name: string; value: string };
-  staticAuthQueryParam?: { name: string; value: string };
-  fetch?: typeof fetch;
+  constructor(message: string, status: number, wwwAuthenticate?: string) {
+    super(message);
+    this.name = 'McpHttpError';
+    this.status = status;
+    this.wwwAuthenticate = wwwAuthenticate;
+  }
 }
 
 /**
@@ -61,69 +39,37 @@ export class McpClient {
   private nextId = 1;
   /** When set, token is sent as a URL query parameter instead of Authorization header. */
   private authQueryParam?: string;
-  private tokenAuthHeader?: { name: string; prefix?: string | null };
-  private additionalHeaders?: Record<string, string>;
-  private staticAuthHeader?: { name: string; value: string };
-  private staticAuthQueryParam?: { name: string; value: string };
-  private fetchFn: typeof fetch;
 
-  /** Per-service session IDs to avoid re-initializing on every call. */
+  /**
+   * Per-credential session IDs to avoid re-initializing on every call.
+   * Keyed by a hash of the bearer token (never the raw token — see credentialKey()),
+   * so that concurrent callers with different tokens never share an
+   * `Mcp-Session-Id`. A single McpClient instance is a singleton per service
+   * across all requests in the process, so keying on serviceName alone would
+   * let one user's session (and thus session-scoped authorization context) be
+   * reused for another user's tools/list + tools/call requests.
+   */
   private sessions = new Map<string, string | null>();
-  private protocolVersions = new Map<string, string>();
 
-  constructor(opts: McpClientOptions) {
+  constructor(opts: { url: string; serviceName: string; authQueryParam?: string }) {
     this.url = opts.url;
     this.serviceName = opts.serviceName;
     this.authQueryParam = opts.authQueryParam;
-    this.tokenAuthHeader = opts.tokenAuthHeader;
-    this.additionalHeaders = opts.additionalHeaders;
-    this.staticAuthHeader = opts.staticAuthHeader;
-    this.staticAuthQueryParam = opts.staticAuthQueryParam;
-    this.fetchFn = opts.fetch ?? ((input, init) => globalThis.fetch(input, init));
   }
 
   /** Build fetch URL and headers with auth + session. */
   private buildFetchOpts(token?: string, sessionId?: string | null): { url: string; headers: Record<string, string> } {
     const headers: Record<string, string> = {
-      ...this.validateAdditionalHeaders(this.additionalHeaders),
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
     };
 
-    const tokenAuthSources = [this.authQueryParam, this.tokenAuthHeader].filter(Boolean).length;
-    if (token && tokenAuthSources > 1) {
-      throw new Error(`MCP ${this.serviceName}: ambiguous token auth placement`);
-    }
-    const staticAuthSources = [this.staticAuthHeader, this.staticAuthQueryParam].filter(Boolean).length;
-    if (staticAuthSources > 1) {
-      throw new Error(`MCP ${this.serviceName}: ambiguous static auth placement`);
-    }
     let url = this.url;
-    if (token && this.staticAuthHeader) {
-      throw new Error(`MCP ${this.serviceName}: ambiguous auth sources; cannot send both access token and static auth header`);
-    }
-    if (token && this.staticAuthQueryParam) {
-      throw new Error(`MCP ${this.serviceName}: ambiguous auth sources; cannot send both access token and static auth query parameter`);
-    }
-
     if (token && this.authQueryParam) {
-      url = this.withQueryParam(this.url, this.authQueryParam, token);
-    } else if (token && this.tokenAuthHeader) {
-      const header = this.validateTokenAuthHeader(this.tokenAuthHeader, token);
-      headers[header.name] = header.value;
+      const sep = this.url.includes('?') ? '&' : '?';
+      url = `${this.url}${sep}${this.authQueryParam}=${encodeURIComponent(token)}`;
     } else if (token) {
       headers['Authorization'] = `Bearer ${token}`;
-    } else if (this.staticAuthHeader) {
-      const header = this.validateStaticAuthHeader(this.staticAuthHeader);
-      headers[header.name] = header.value;
-    } else if (this.staticAuthQueryParam) {
-      const param = this.validateStaticAuthQueryParam(this.staticAuthQueryParam);
-      url = this.withQueryParam(this.url, param.name, param.value);
-    }
-
-    const protocolVersion = this.protocolVersions.get(this.serviceName);
-    if (protocolVersion) {
-      headers['MCP-Protocol-Version'] = protocolVersion;
     }
     if (sessionId) {
       headers['Mcp-Session-Id'] = sessionId;
@@ -138,7 +84,6 @@ export class McpClient {
     params: Record<string, unknown> | undefined,
     token: string | undefined,
     sessionId?: string | null,
-    retryOnStaleSession = true,
   ): Promise<{ result: T; sessionId: string | null }> {
     const req: JsonRpcRequest = {
       jsonrpc: '2.0',
@@ -149,23 +94,19 @@ export class McpClient {
 
     const { url: fetchUrl, headers } = this.buildFetchOpts(token, sessionId);
 
-    const res = await this.fetchFn(fetchUrl, {
+    const res = await fetch(fetchUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify(req),
     });
 
     if (!res.ok) {
-      if (res.status === 404 && sessionId && retryOnStaleSession) {
-        this.sessions.delete(this.serviceName);
-        this.protocolVersions.delete(this.serviceName);
-        const nextSessionId = await this.ensureInitialized(token);
-        const retry = await this.rpc<T>(method, params, token, nextSessionId, false);
-        return retry;
-      }
-
       const body = await res.text().catch(() => '');
-      throw new Error(`MCP ${this.serviceName} ${method} failed: HTTP ${res.status}${body ? ` — ${body.slice(0, 200)}` : ''}`);
+      throw new McpHttpError(
+        `MCP ${this.serviceName} ${method} failed: HTTP ${res.status}${body ? ` — ${body.slice(0, 200)}` : ''}`,
+        res.status,
+        res.headers.get('www-authenticate') ?? undefined,
+      );
     }
 
     // Capture session ID from response header
@@ -225,26 +166,37 @@ export class McpClient {
     const { url: fetchUrl, headers } = this.buildFetchOpts(token, sessionId);
 
     // Fire and forget — notifications don't have responses
-    await this.fetchFn(fetchUrl, {
+    await fetch(fetchUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify(req),
     });
   }
 
+  /** Derive a cache key from the credential identity — a short hash of the bearer
+   *  token, never the raw token itself. `"anon"` is used for the no-auth / no-token
+   *  case. This client instance is a per-service singleton shared across all
+   *  callers in the process, so the key must be scoped to the credential, not just
+   *  the service — otherwise one user's session (and its server-side authorization
+   *  context) would be reused for another user's requests. */
+  private credentialKey(token?: string): string {
+    if (!token) return 'anon';
+    return createHash('sha256').update(token).digest('hex').slice(0, 16);
+  }
+
   /**
    * Ensure the session is initialized for this token.
    * MCP Streamable HTTP spec requires initialize before other methods.
-   * Falls back to no-session mode only when the server clearly does not
-   * support the initialize handshake (404, 501, or JSON-RPC method-not-found).
-   * All other initialization errors are propagated so the caller sees the real
-   * failure instead of a confusing "Session Key missing" from a later request.
+   * Falls back to no-session mode if initialize fails (some servers don't require it).
    */
   private async ensureInitialized(token?: string): Promise<string | null> {
-    // Key on service name — sessions are server-side and survive token rotation.
-    // Using the token as key caused cache misses on every OAuth refresh, forcing
-    // redundant initialize + notify round-trips to the MCP server.
-    const cacheKey = this.serviceName;
+    // Key on a hash of the credential (per credentialKey()), not just service name.
+    // Sessions are server-side and are re-initialized whenever the credential
+    // changes — including on token rotation, since we can't tell a rotated token
+    // apart from a different user's token without re-running initialize. That's an
+    // accepted cost: it trades a few extra initialize + notify round-trips for never
+    // reusing one caller's session (and authorization context) for another's calls.
+    const cacheKey = this.credentialKey(token);
     if (this.sessions.has(cacheKey)) {
       return this.sessions.get(cacheKey) ?? null;
     }
@@ -257,21 +209,15 @@ export class McpClient {
       }>(
         'initialize',
         {
-          protocolVersion: LATEST_MCP_PROTOCOL_VERSION,
+          protocolVersion: '2024-11-05',
           capabilities: {},
           clientInfo: { name: 'valet', version: '1.0.0' },
         },
         token,
       );
 
-      const protocolVersion = result?.protocolVersion;
-      if (!SUPPORTED_MCP_PROTOCOL_VERSIONS.has(protocolVersion)) {
-        throw new Error(`Unsupported MCP protocol version negotiated by ${this.serviceName}: ${protocolVersion}`);
-      }
-
       console.log(`[McpClient] ${this.serviceName} initialized: protocol=${result?.protocolVersion}, sessionId=${sessionId}, server=${result?.serverInfo?.name}/${result?.serverInfo?.version}`);
 
-      this.protocolVersions.set(cacheKey, protocolVersion);
       this.sessions.set(cacheKey, sessionId);
 
       // Send initialized notification
@@ -279,23 +225,13 @@ export class McpClient {
 
       return sessionId;
     } catch (err) {
-      if (err instanceof Error && /Unsupported MCP protocol version/i.test(err.message)) {
-        throw err;
-      }
-
-      // Only fall back to no-session mode when the server clearly doesn't
-      // support the initialize method. For all other errors (auth, network,
-      // server errors), propagate so the caller sees the real failure.
-      if (isInitializeNotSupported(err)) {
-        console.warn(
-          `[McpClient] ${this.serviceName} initialize not supported, falling back to no-session mode:`,
-          err instanceof Error ? err.message : String(err),
-        );
-        this.sessions.set(cacheKey, null);
-        return null;
-      }
-
-      throw err;
+      console.warn(
+        `[McpClient] ${this.serviceName} initialize failed, falling back to no-session mode:`,
+        err instanceof Error ? err.message : String(err),
+      );
+      // Cache null so we don't retry initialization on every call
+      this.sessions.set(cacheKey, null);
+      return null;
     }
   }
 
@@ -312,96 +248,4 @@ export class McpClient {
     const { result } = await this.rpc<McpToolResult>('tools/call', { name, arguments: args }, token, sessionId);
     return result;
   }
-
-  private validateAdditionalHeaders(headers?: Record<string, string>): Record<string, string> {
-    if (!headers) return {};
-
-    const normalized = new Set<string>();
-    const validated: Record<string, string> = {};
-    for (const [name, value] of Object.entries(headers)) {
-      const lowerName = this.validateHeaderName(name);
-      if (normalized.has(lowerName)) {
-        throw new Error(`MCP ${this.serviceName}: duplicate additional header "${name}"`);
-      }
-      normalized.add(lowerName);
-      if (PROTECTED_ADDITIONAL_HEADERS.has(lowerName) || lowerName.startsWith('proxy-') || lowerName.startsWith('sec-')) {
-        throw new Error(`MCP ${this.serviceName}: protected header "${name}" cannot be configured as an additional header`);
-      }
-      this.validateHeaderValue(name, value);
-      validated[name] = value;
-    }
-    return validated;
-  }
-
-  private validateStaticAuthHeader(header: { name: string; value: string }): { name: string; value: string } {
-    const lowerName = this.validateHeaderName(header.name);
-    if (
-      lowerName !== 'authorization'
-      && (PROTECTED_ADDITIONAL_HEADERS.has(lowerName) || lowerName.startsWith('proxy-') || lowerName.startsWith('sec-'))
-    ) {
-      throw new Error(`MCP ${this.serviceName}: protected header "${header.name}" cannot be used as a static auth header`);
-    }
-    this.validateHeaderValue(header.name, header.value);
-    return header;
-  }
-
-  private validateTokenAuthHeader(header: { name: string; prefix?: string | null }, token: string): { name: string; value: string } {
-    const lowerName = this.validateHeaderName(header.name);
-    if (
-      lowerName !== 'authorization'
-      && (PROTECTED_ADDITIONAL_HEADERS.has(lowerName) || lowerName.startsWith('proxy-') || lowerName.startsWith('sec-'))
-    ) {
-      throw new Error(`MCP ${this.serviceName}: protected header "${header.name}" cannot be used as a token auth header`);
-    }
-    const value = header.prefix ? `${header.prefix} ${token}` : token;
-    this.validateHeaderValue(header.name, value);
-    return { name: header.name, value };
-  }
-
-  private validateStaticAuthQueryParam(param: { name: string; value: string }): { name: string; value: string } {
-    this.validateQueryParamName(param.name);
-    return param;
-  }
-
-  private validateHeaderName(name: string): string {
-    if (!HTTP_FIELD_NAME_RE.test(name)) {
-      throw new Error(`MCP ${this.serviceName}: invalid header name "${name}"`);
-    }
-    return name.toLowerCase();
-  }
-
-  private validateHeaderValue(name: string, value: string): void {
-    if (/[\r\n\0]/.test(value)) {
-      throw new Error(`MCP ${this.serviceName}: invalid value for header "${name}"`);
-    }
-  }
-
-  private validateQueryParamName(name: string): void {
-    if (!/^[A-Za-z0-9._~-]{1,128}$/.test(name)) {
-      throw new Error(`MCP ${this.serviceName}: invalid auth query parameter name "${name}"`);
-    }
-  }
-
-  private withQueryParam(baseUrl: string, name: string, value: string): string {
-    this.validateQueryParamName(name);
-    const sep = baseUrl.includes('?') ? '&' : '?';
-    return `${baseUrl}${sep}${name}=${encodeURIComponent(value)}`;
-  }
-}
-
-/**
- * Detect errors that indicate the server does not support the MCP initialize
- * handshake at all (pre-session servers).  Only these should trigger the
- * no-session fallback; everything else is a real failure.
- */
-function isInitializeNotSupported(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const msg = err.message;
-  // HTTP 404 — server has no initialize endpoint
-  if (/HTTP 404\b/.test(msg)) return true;
-  // HTTP 501 — server explicitly says "not implemented"
-  if (/HTTP 501\b/.test(msg)) return true;
-  // JSON-RPC method-not-found error code (-32601)
-  if (/\[-32601]/.test(msg) || /method not found/i.test(msg)) return true;
-  return false;
 }

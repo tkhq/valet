@@ -1,199 +1,252 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  buildAuthorizationUrl,
-  exchangeCodeWithClientCredentials,
-  refreshTokenPkce,
-  refreshTokenWithClientCredentials,
-} from './oauth.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildAuthorizationUrl, discoverAuthServer, exchangeCodePkce, refreshTokenPkce } from './oauth.js';
 
-async function readForm(init?: RequestInit): Promise<URLSearchParams> {
-  return init?.body as URLSearchParams;
+// ── fixtures ─────────────────────────────────────────────────────────
+
+const AS_METADATA = {
+  authorization_endpoint: 'https://auth.example.com/authorize',
+  token_endpoint: 'https://auth.example.com/token',
+  registration_endpoint: 'https://auth.example.com/register',
+};
+
+/** Map of exact URL → JSON body. Any URL not in the map gets a 404. */
+function mockFetchRoutes(routes: Record<string, unknown>): ReturnType<typeof vi.fn> {
+  const calls: string[] = [];
+  const fn = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calls.push(url);
+    const body = routes[url];
+    if (body === undefined) {
+      return new Response('not found', { status: 404 });
+    }
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+  vi.stubGlobal('fetch', fn);
+  return fn;
 }
 
-describe('MCP OAuth helpers', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
+beforeEach(() => {
+  vi.restoreAllMocks();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+// ── discoverAuthServer ───────────────────────────────────────────────
+
+describe('discoverAuthServer', () => {
+  it('follows protected-resource metadata to the authorization server (Notion/Cloudflare shape)', async () => {
+    // Real-world shape: the MCP server lives at /mcp, PRM lives at the
+    // origin root with the path inserted AFTER the well-known segment
+    // (RFC 9728), and points at a separate issuer.
+    const fetchMock = mockFetchRoutes({
+      'https://mcp.example.com/.well-known/oauth-protected-resource/mcp': {
+        resource: 'https://mcp.example.com/mcp',
+        authorization_servers: ['https://auth.example.com'],
+      },
+      'https://auth.example.com/.well-known/oauth-authorization-server': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com/mcp');
+    expect(meta.authorization_endpoint).toBe(AS_METADATA.authorization_endpoint);
+    expect(meta.token_endpoint).toBe(AS_METADATA.token_endpoint);
+    // Never the pre-fix suffix form as the first probe.
+    expect(fetchMock.mock.calls[0]?.[0]).not.toBe(
+      'https://mcp.example.com/mcp/.well-known/oauth-authorization-server',
+    );
   });
 
-  it('builds PKCE authorization URLs with S256 and resource without leaking the verifier', () => {
+  it('returns the scopes the protected resource advertises apart from the issuer scopes', async () => {
+    // Metabase 1.64 shape: the resource gates tools on five scopes, while
+    // the issuer also lists the scopes of the older tool surface.
+    mockFetchRoutes({
+      'https://mb.example.com/.well-known/oauth-protected-resource/api/metabase-mcp': {
+        resource: 'https://mb.example.com/api/metabase-mcp',
+        authorization_servers: ['https://mb.example.com'],
+        scopes_supported: ['agent:content:read', 'agent:query:run'],
+      },
+      'https://mb.example.com/.well-known/oauth-authorization-server': {
+        ...AS_METADATA,
+        scopes_supported: ['agent:content:read', 'agent:query', 'agent:query:run'],
+      },
+    });
+
+    const meta = await discoverAuthServer('https://mb.example.com/api/metabase-mcp');
+    expect(meta.resource_scopes_supported).toEqual(['agent:content:read', 'agent:query:run']);
+    expect(meta.scopes_supported).toEqual(['agent:content:read', 'agent:query', 'agent:query:run']);
+    expect(meta.resource).toBe('https://mb.example.com/api/metabase-mcp');
+  });
+
+  it('returns the resource scopes when the metadata names no authorization server', async () => {
+    // RFC 9728 makes authorization_servers optional; the scopes still count.
+    mockFetchRoutes({
+      'https://mcp.example.com/.well-known/oauth-protected-resource/mcp': {
+        resource: 'https://mcp.example.com/mcp',
+        scopes_supported: ['new:read'],
+      },
+      'https://mcp.example.com/.well-known/oauth-authorization-server': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com/mcp');
+    expect(meta.resource_scopes_supported).toEqual(['new:read']);
+    expect(meta.authorization_endpoint).toBe(AS_METADATA.authorization_endpoint);
+  });
+
+  it('ignores resource scopes from metadata that describes a different resource', async () => {
+    // The path document is down; the root document describes another
+    // resource, so its scopes must not reach the authorize request.
+    mockFetchRoutes({
+      'https://mcp.example.com/.well-known/oauth-protected-resource': {
+        resource: 'https://mcp.example.com/',
+        authorization_servers: ['https://auth.example.com'],
+        scopes_supported: ['admin:all'],
+      },
+      'https://auth.example.com/.well-known/oauth-authorization-server': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com/api/mcp');
+    expect(meta.resource_scopes_supported).toBeUndefined();
+    expect(meta.resource).toBeUndefined();
+  });
+
+  it('treats a resource that differs by a trailing slash as a different resource', async () => {
+    mockFetchRoutes({
+      'https://mcp.example.com/.well-known/oauth-protected-resource': {
+        resource: 'https://mcp.example.com/api/mcp/',
+        scopes_supported: ['admin:all'],
+      },
+      'https://mcp.example.com/.well-known/oauth-authorization-server': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com/api/mcp');
+    expect(meta.resource_scopes_supported).toBeUndefined();
+  });
+
+  it('falls back to AS metadata on the MCP origin when there is no protected-resource metadata', async () => {
+    mockFetchRoutes({
+      'https://mcp.example.com/.well-known/oauth-authorization-server/mcp': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com/mcp');
+    expect(meta.token_endpoint).toBe(AS_METADATA.token_endpoint);
+  });
+
+  it('falls back to the origin-root AS metadata for a path-bearing server URL (Linear shape)', async () => {
+    mockFetchRoutes({
+      'https://mcp.example.com/.well-known/oauth-authorization-server': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com/mcp');
+    expect(meta.authorization_endpoint).toBe(AS_METADATA.authorization_endpoint);
+  });
+
+  it('discovers a path-bearing issuer via the RFC 8414 path-inserted form', async () => {
+    mockFetchRoutes({
+      'https://mcp.example.com/.well-known/oauth-protected-resource/mcp': {
+        resource: 'https://mcp.example.com/mcp',
+        authorization_servers: ['https://idp.example.com/tenant1'],
+      },
+      'https://idp.example.com/.well-known/oauth-authorization-server/tenant1': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com/mcp');
+    expect(meta.token_endpoint).toBe(AS_METADATA.token_endpoint);
+  });
+
+  it('falls back to OpenID Connect discovery when OAuth AS metadata is absent', async () => {
+    mockFetchRoutes({
+      'https://mcp.example.com/.well-known/oauth-protected-resource/mcp': {
+        resource: 'https://mcp.example.com/mcp',
+        authorization_servers: ['https://idp.example.com'],
+      },
+      'https://idp.example.com/.well-known/openid-configuration': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com/mcp');
+    expect(meta.authorization_endpoint).toBe(AS_METADATA.authorization_endpoint);
+  });
+
+  it('still supports the legacy suffix form as a last resort', async () => {
+    mockFetchRoutes({
+      'https://mcp.example.com/mcp/.well-known/oauth-authorization-server': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com/mcp');
+    expect(meta.token_endpoint).toBe(AS_METADATA.token_endpoint);
+  });
+
+  it('ignores metadata responses that lack the endpoints', async () => {
+    mockFetchRoutes({
+      // Root form answers 200 but with an incomplete body; the legacy
+      // suffix form has the real metadata.
+      'https://mcp.example.com/.well-known/oauth-authorization-server': { issuer: 'x' },
+      'https://mcp.example.com/mcp/.well-known/oauth-authorization-server': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com/mcp');
+    expect(meta.token_endpoint).toBe(AS_METADATA.token_endpoint);
+  });
+
+  it('throws an error naming every attempted URL when discovery fails everywhere', async () => {
+    mockFetchRoutes({});
+
+    await expect(discoverAuthServer('https://mcp.example.com/mcp')).rejects.toThrow(
+      /MCP OAuth discovery failed[\s\S]*oauth-authorization-server/,
+    );
+  });
+
+  it('handles a server URL with no path component', async () => {
+    mockFetchRoutes({
+      'https://mcp.example.com/.well-known/oauth-authorization-server': AS_METADATA,
+    });
+
+    const meta = await discoverAuthServer('https://mcp.example.com');
+    expect(meta.token_endpoint).toBe(AS_METADATA.token_endpoint);
+  });
+});
+
+// ── RFC 8707 resource indicator ──────────────────────────────────────
+
+describe('resource indicator', () => {
+  const resource = 'https://mb.example.com/api/metabase-mcp';
+
+  function captureTokenRequests(): URLSearchParams[] {
+    const bodies: URLSearchParams[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(new URLSearchParams(String(init?.body)));
+      return new Response(JSON.stringify({ access_token: 'at', refresh_token: 'rt' }), { status: 200 });
+    }));
+    return bodies;
+  }
+
+  it('names the resource on the authorize URL, the code exchange, and the refresh', async () => {
     const url = new URL(buildAuthorizationUrl({
-      authorizationEndpoint: 'https://login.salesforce.com/services/oauth2/authorize',
-      clientId: 'client-123',
-      redirectUri: 'https://app.example.com/integrations/callback',
-      codeChallenge: 'challenge-abc',
-      state: 'state-123',
-      scopes: ['mcp_api', 'refresh_token'],
-      resource: 'https://api.salesforce.com/platform/mcp/v1/platform/sobject-all',
+      authorizationEndpoint: 'https://mb.example.com/oauth/authorize',
+      clientId: 'c1', redirectUri: 'https://valet.example/cb', codeChallenge: 'ch', state: 's',
+      scopes: ['agent:content:read'], resource,
     }));
+    expect(url.searchParams.get('resource')).toBe(resource);
 
-    expect(url.searchParams.get('client_id')).toBe('client-123');
-    expect(url.searchParams.get('code_challenge_method')).toBe('S256');
-    expect(url.searchParams.get('code_challenge')).toBe('challenge-abc');
-    expect(url.searchParams.get('scope')).toBe('mcp_api refresh_token');
-    expect(url.searchParams.get('resource')).toBe('https://api.salesforce.com/platform/mcp/v1/platform/sobject-all');
-    expect(url.searchParams.has('code_verifier')).toBe(false);
+    const bodies = captureTokenRequests();
+    await exchangeCodePkce({ tokenEndpoint: 'https://mb.example.com/oauth/token', clientId: 'c1', code: 'code', redirectUri: 'https://valet.example/cb', codeVerifier: 'v', resource });
+    await refreshTokenPkce({ tokenEndpoint: 'https://mb.example.com/oauth/token', clientId: 'c1', refreshToken: 'rt', resource });
+    expect(bodies.map((b) => b.get('resource'))).toEqual([resource, resource]);
   });
 
-  it('exchanges codes with client_secret_basic and matching resource', async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      const form = await readForm(init);
-      expect(init?.headers).toMatchObject({
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Authorization: `Basic ${btoa('client-123:secret-456')}`,
-      });
-      expect(form.get('grant_type')).toBe('authorization_code');
-      expect(form.get('client_id')).toBe('client-123');
-      expect(form.get('client_secret')).toBeNull();
-      expect(form.get('code_verifier')).toBe('verifier-789');
-      expect(form.get('resource')).toBe('https://api.salesforce.com/platform/mcp/v1/platform/sobject-all');
-      return new Response(JSON.stringify({ access_token: 'access', refresh_token: 'refresh' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    await expect(exchangeCodeWithClientCredentials({
-      tokenEndpoint: 'https://login.salesforce.com/services/oauth2/token',
-      clientId: 'client-123',
-      clientSecret: 'secret-456',
-      tokenEndpointAuthMethod: 'client_secret_basic',
-      code: 'code-abc',
-      redirectUri: 'https://app.example.com/integrations/callback',
-      codeVerifier: 'verifier-789',
-      resource: 'https://api.salesforce.com/platform/mcp/v1/platform/sobject-all',
-    })).resolves.toMatchObject({ access_token: 'access', refresh_token: 'refresh' });
-  });
-
-  it('form-encodes client credentials before building client_secret_basic auth', async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      expect(init?.headers).toMatchObject({
-        Authorization: `Basic ${btoa('client%3A123:s%C3%ABcret%2B456')}`,
-      });
-      return new Response(JSON.stringify({ access_token: 'access' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    });
-
-    await exchangeCodeWithClientCredentials({
-      tokenEndpoint: 'https://login.example.com/token',
-      clientId: 'client:123',
-      clientSecret: 'sëcret+456',
-      tokenEndpointAuthMethod: 'client_secret_basic',
-      code: 'code-abc',
-      redirectUri: 'https://app.example.com/integrations/callback',
-      codeVerifier: 'verifier-789',
-      fetch: fetchMock,
-    });
-  });
-
-  it('exchanges and refreshes with client_secret_post', async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      const form = await readForm(init);
-      expect(init?.headers).not.toHaveProperty('Authorization');
-      expect(form.get('client_id')).toBe('client-123');
-      expect(form.get('client_secret')).toBe('secret-456');
-      return new Response(JSON.stringify({ access_token: 'access' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    await exchangeCodeWithClientCredentials({
-      tokenEndpoint: 'https://example.com/token',
-      clientId: 'client-123',
-      clientSecret: 'secret-456',
-      tokenEndpointAuthMethod: 'client_secret_post',
-      code: 'code-abc',
-      redirectUri: 'https://app.example.com/integrations/callback',
-      codeVerifier: 'verifier-789',
-    });
-
-    await refreshTokenWithClientCredentials({
-      tokenEndpoint: 'https://example.com/token',
-      clientId: 'client-123',
-      clientSecret: 'secret-456',
-      tokenEndpointAuthMethod: 'client_secret_post',
-      refreshToken: 'refresh-123',
-    });
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it('omits client secrets for public PKCE refreshes', async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      const form = await readForm(init);
-      expect(init?.headers).not.toHaveProperty('Authorization');
-      expect(form.get('client_id')).toBe('client-123');
-      expect(form.get('client_secret')).toBeNull();
-      expect(form.get('resource')).toBe('https://mcp.example.com');
-      return new Response(JSON.stringify({ access_token: 'access' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    await refreshTokenWithClientCredentials({
-      tokenEndpoint: 'https://example.com/token',
-      clientId: 'client-123',
-      tokenEndpointAuthMethod: 'none',
-      refreshToken: 'refresh-123',
-      resource: 'https://mcp.example.com',
-    });
-  });
-
-  it('includes matching resource for public PKCE refreshes', async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      const form = await readForm(init);
-      expect(form.get('grant_type')).toBe('refresh_token');
-      expect(form.get('client_id')).toBe('client-123');
-      expect(form.get('refresh_token')).toBe('refresh-123');
-      expect(form.get('resource')).toBe('https://mcp.example.com/mcp');
-      return new Response(JSON.stringify({ access_token: 'access' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    });
-
-    await refreshTokenPkce({
-      tokenEndpoint: 'https://example.com/token',
-      clientId: 'client-123',
-      refreshToken: 'refresh-123',
-      resource: 'https://mcp.example.com/mcp',
-      fetch: fetchMock,
-    });
-  });
-
-  it('uses injected fetch for client-credential exchange and refresh', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      throw new Error('global fetch should not be used');
+  it('sends no resource parameter when none is given', async () => {
+    const url = new URL(buildAuthorizationUrl({
+      authorizationEndpoint: 'https://auth.example.com/authorize',
+      clientId: 'c1', redirectUri: 'https://valet.example/cb', codeChallenge: 'ch', state: 's',
     }));
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ access_token: 'access' }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    }));
+    expect(url.searchParams.has('resource')).toBe(false);
 
-    await exchangeCodeWithClientCredentials({
-      tokenEndpoint: 'https://example.com/token',
-      clientId: 'client-123',
-      tokenEndpointAuthMethod: 'none',
-      code: 'code-abc',
-      redirectUri: 'https://app.example.com/integrations/callback',
-      codeVerifier: 'verifier-789',
-      fetch: fetchMock,
-    });
-
-    await refreshTokenWithClientCredentials({
-      tokenEndpoint: 'https://example.com/token',
-      clientId: 'client-123',
-      tokenEndpointAuthMethod: 'none',
-      refreshToken: 'refresh-123',
-      fetch: fetchMock,
-    });
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const bodies = captureTokenRequests();
+    await exchangeCodePkce({ tokenEndpoint: 'https://auth.example.com/token', clientId: 'c1', code: 'code', redirectUri: 'https://valet.example/cb', codeVerifier: 'v' });
+    await refreshTokenPkce({ tokenEndpoint: 'https://auth.example.com/token', clientId: 'c1', refreshToken: 'rt' });
+    expect(bodies.map((b) => b.has('resource'))).toEqual([false, false]);
   });
 });

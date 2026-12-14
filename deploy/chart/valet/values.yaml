@@ -1,0 +1,535 @@
+# Default values for the valet chart.
+# See deploy/chart/valet/README.md for install ordering (agent-sandbox CRDs
+# +controller must be installed BEFORE this chart).
+
+api:
+  # The engine is a stateful singleton (in-memory submission claim loop,
+  # WS fan-out) — do NOT scale this beyond 1 replica. There is no leader
+  # election or shared engine state across pods.
+  replicas: 1
+
+  # Database upgrades run before the HTTP listener binds. Allow 30 minutes
+  # for that work and 35 minutes for rollout progress. Session restore runs
+  # after bind and remains controlled by readiness.
+  startupProbe:
+    failureThreshold: 360 # 5-second units = 30 minutes. The probe polls every 1s.
+  progressDeadlineSeconds: 2100
+
+  # SIGTERM drain budget. The api exits within 20s of SIGTERM; keep this above.
+  terminationGracePeriodSeconds: 30
+
+  # Route Service traffic to the api pod while it is not ready, so callers get
+  # the api's own 503 + Retry-After during boot and drain instead of an
+  # ingress error or a refused connection. Correct only with one replica on
+  # Recreate. Set false for RollingUpdate (see the chart README).
+  publishNotReadyAddresses: true
+
+  # Pull the new api image onto the nodes before the Recreate rollout stops
+  # the old pod. A pre-upgrade hook Job runs `replicas` pods of the new image,
+  # one per node that matches the api's nodeSelector, tolerations, and
+  # affinity.nodeAffinity, and Helm waits for them. This removes the image
+  # pull (about 10s on a cold node) from the 503 window. Set replicas to the
+  # number of nodes the api can schedule on: with fewer, some nodes stay cold.
+  # If a pod cannot finish within activeDeadlineSeconds, the hook fails the
+  # upgrade before the old pod stops.
+  imagePrepull:
+    enabled: true
+    replicas: 2
+    activeDeadlineSeconds: 300
+
+  # Defaults target the local reference env (`make k8s-build` images, visible
+  # to k3s via Rancher Desktop moby mode). CI publishes multi-arch images to
+  # GHCR on every dev-v2 merge (.github/workflows/docker-publish.yml) — for a
+  # remote cluster, point at those and pin the immutable sha tag:
+  #   repository: ghcr.io/<owner>/valet-api
+  #   tag: sha-<shortsha>
+  # (The moving `dev-v2` tag + `pullPolicy: IfNotPresent` is a stale-image
+  # trap: a node that already has the tag never re-pulls.)
+  image:
+    repository: valet-api
+    tag: dev
+    pullPolicy: IfNotPresent
+
+  # Names of existing `kubernetes.io/dockerconfigjson` Secrets (in the
+  # release namespace) for pulling the api image from a private registry.
+  # Unneeded for the public GHCR images.
+  imagePullSecrets: []
+
+  port: 8787
+
+  # Postgres connection pool for the api process. pgPoolMax maps to
+  # VALET_PG_POOL_MAX (api default 30). pgPoolConnectTimeoutMs maps to
+  # VALET_PG_POOL_CONNECT_TIMEOUT_MS (api default 30000) — how long a query
+  # waits for a free pool client before it errors; 0 waits forever. Empty →
+  # omit the env vars and use the api defaults. Keep pgPoolMax below the
+  # database's max_connections minus its reserved/superuser slots.
+  pgPoolMax: ""
+  pgPoolConnectTimeoutMs: ""
+
+  # Requests cover the measured usage: 0.12 CPU cores and 880 MiB of memory.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+  # Scheduling controls. Empty values add no scheduling constraints.
+  # The agents-dev deploy can pin the api to a dedicated, tainted "platform"
+  # node group. This isolates its kubelet from sandbox disk-IO storms on
+  # general nodes, which stranded the api during the 2026-09-02 and
+  # 2026-09-04 outages.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  # Non-secret env, merged into the api ConfigMap.
+  # BETTER_AUTH_URL must be https:// — better-auth marks session cookies
+  # Secure, so plain http breaks login once TLS terminates at the ingress.
+  betterAuthUrl: "https://valet.localdev"
+
+  # Optional social/SSO env (non-secret half — client IDs, issuer, domain).
+  # Secret halves (client secrets) live under api.secrets below.
+  auth:
+    # Sign-in methods to turn on, as a comma list: password, oidc, google,
+    # github. Login is off for every method not listed. When this is empty
+    # and oidcIssuer is set, the api turns on oidc alone (SSO only, no
+    # password). Example for password sign-in only: "password".
+    methods: ""
+    # The method the login page shows first. Empty: the first listed method.
+    primaryMethod: ""
+    oidcIssuer: ""
+    oidcClientId: ""
+    oidcName: ""
+    oidcDomain: ""
+    googleClientId: ""
+    githubClientId: ""
+    trustedOrigins: ""
+    allowedEmailDomains: ""
+    # Comma-separated administrator emails (AUTH_ADMIN_EMAILS). Each becomes
+    # an org admin on SSO sign-in, or on Google/GitHub sign-in with a verified
+    # email. With SSO on, the api refuses to boot until an admin exists or one
+    # is listed here.
+    adminEmails: ""
+    # MCP dynamic client registration (AUTH_MCP_*). Each value renders only
+    # when set; empty keeps the api default shown here.
+    mcp:
+      # "open" (default) or "off". Off refuses new registrations; apps that
+      # already connected keep working.
+      registration: ""
+      # Registrations each address may make in an hour (default 10; 0 = no limit).
+      registrationRatePerHour: ""
+      # Refuse registration while this many clients from the last day have no
+      # consent and no token (default 200; 0 = no cap).
+      unconsentedClientCap: ""
+      # Redirect URIs one registration may hold (default 5; at least 1).
+      maxRedirectUris: ""
+      # Native app schemes a redirect URI may use, as a comma list
+      # (default "claude,cursor").
+      appSchemes: ""
+
+  # Outbound URL guard for admin-configured endpoints, such as custom LLM
+  # provider base URLs. The api refuses link-local, loopback, private,
+  # cluster, and instance-internal targets at save time and at request time.
+  security:
+    # Comma-separated hosts, *.suffix patterns, and CIDR ranges that skip
+    # the guard (VALET_OUTBOUND_URL_ALLOWLIST). Use it for a self-hosted
+    # endpoint, for example "vllm.corp.example,10.20.0.0/16".
+    outboundUrlAllowlist: ""
+    # Comma-separated extra hosts or addresses to refuse (VALET_INTERNAL_HOSTS),
+    # for example an internal registry proxy.
+    internalHosts: ""
+
+  # Optional pre-existing GitHub App (non-secret half — the `GITHUB_APP_*`
+  # env fallback). Set these three plus the api.secrets.githubApp* values
+  # to make the deployment GitHub-capable without running the in-app
+  # manifest flow. Nothing is written to the database; the env is the
+  # config. An org that later completes the manifest flow shadows this.
+  # The app's webhook URL must point at
+  # {public URL}/webhooks/github-app. See
+  # docs/specs/2026-07-16-github-repo-integration-design.md.
+  githubApp:
+    appId: ""
+    slug: ""
+    clientId: ""
+
+  # Secret values. Leave blank to have the chart generate-and-retain them
+  # (see templates/secret.yaml's lookup-based retain guard) — regenerating
+  # BETTER_AUTH_SECRET on every `helm upgrade` would invalidate every
+  # session AND rotate the sandbox JWT master (VALET_SANDBOX_JWT_MASTER
+  # falls back to BETTER_AUTH_SECRET when unset).
+  #
+  # DO NOT commit real values here — placeholders only.
+  secrets:
+    betterAuthSecret: ""
+    encryptionKey: ""
+    anthropicApiKey: ""
+    oidcClientSecret: ""
+    googleClientSecret: ""
+    githubClientSecret: ""
+    # Secret half of api.githubApp (the `GITHUB_APP_*` env fallback).
+    # githubAppPrivateKey takes the app's PEM, raw or base64-encoded.
+    # githubAppWebhookSecret is optional (leave blank for a webhook-less
+    # app). These are never chart-generated — set them, or deliver them
+    # via api.extraEnvFrom (e.g. External Secrets Operator).
+    githubAppPrivateKey: ""
+    githubAppClientSecret: ""
+    githubAppWebhookSecret: ""
+
+  # Optional instance config file content (multiline YAML string). Supply via
+  # --set-file api.instanceConfig=config/valet.prod.yaml on helm install/upgrade.
+  # When set, the chart creates a ConfigMap (<fullname>-instance-config), mounts
+  # it at /etc/valet, and sets VALET_CONFIG=/etc/valet/valet.yaml on the api
+  # container. Also rolls the Deployment when the content changes (via checksum
+  # annotation). Leave blank to disable the ConfigMap and mount entirely.
+  instanceConfig: ""
+
+  # Additional envFrom entries appended to the api Deployment. Use this
+  # to load env vars from Secrets/ConfigMaps managed outside the chart
+  # (e.g. External Secrets Operator syncing from AWS Secrets Manager).
+  # Later entries override earlier ones on key collision — leave the
+  # matching chart-managed secrets in api.secrets blank to defer to them.
+  extraEnvFrom: []
+  # - secretRef:
+  #     name: valet-external-secrets
+
+serviceAccount:
+  # ServiceAccount the api pod runs as. Bound (via RoleBinding, in the
+  # sandbox namespace) to the Role granting Sandbox CR + pods/exec/log
+  # access — see templates/rbac.yaml.
+  name: valet-api
+  create: true
+  # Annotations on the ServiceAccount. Use this to bind an IAM role on EKS
+  # (IRSA), which is how the api reaches Amazon Bedrock with no stored key:
+  #   annotations:
+  #     eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<role>
+  # The pod identity webhook then injects AWS_WEB_IDENTITY_TOKEN_FILE and
+  # AWS_REGION into the api container.
+  annotations: {}
+
+sandbox:
+  # Namespace where session Sandbox CRs (and their backing pods/PVCs) live.
+  # Kept separate from the api's own namespace so the RBAC Role below can
+  # stay narrowly scoped instead of granting pod access next to the api
+  # pod itself.
+  namespace: valet-sandboxes
+
+  # Create sandbox.namespace as part of this Helm release. Keep this true for
+  # local installs. Set it to false when the platform owns the namespace. The
+  # namespace must exist before Helm installs namespaced sandbox resources.
+  createNamespace: true
+
+  # The SINGLE sandbox base image (via an auto-seeded kind='external'
+  # source). Every sandbox and every bake chains on it: agent tooling,
+  # gateway, ttyd, code-server, rootless docker toolchain, start scripts.
+  # Pin to sha-<shortsha> for reproducible deploys.
+  fullBaseImage: ghcr.io/tkhq/valet-sandbox:latest
+  # Install this Localhost seccomp profile on each sandbox node before use.
+  browserSeccompProfile: valet/browser.json
+  # Enable only after installing the image and node seccomp profile.
+  browserEnabled: false
+  # Private browser profile, SQLite audit, and transfer storage per session.
+  browserRuntimeStorage: 2Gi
+
+  # RuntimeClass for docker-enabled sandbox pods. Point it at a containerd
+  # runtime configured with `cgroup_writable = true` (containerd >= 2.1,
+  # systemd cgroup driver) so the in-userns dockerd can create
+  # per-container cgroups. Without it the daemon starts but every
+  # `docker run` fails: kubelet mounts the pod cgroupfs read-only and the
+  # cgroup directory is owned by unmapped host root. The cluster operator
+  # must create the RuntimeClass object and the node containerd config;
+  # the chart only threads the name through. Empty → field omitted.
+  dockerRuntimeClass: ""
+
+  # Optional deployment-wide CPU and memory defaults for each sandbox.
+  # Repository resource declarations override these values per field.
+  # CPU is a positive number, including fractions such as 0.5. Memory is a
+  # positive Kubernetes quantity such as 2Gi or 500Mi. Empty means no
+  # deployment default for that field.
+  # Memory is the container's REQUEST; the provider sets the container
+  # memory LIMIT to 3x this value. The request controls scheduling density,
+  # and the burst headroom lets a test suite or build peak on free node
+  # memory instead of the cgroup OOM-killing the sandbox. Under real node
+  # pressure the kubelet evicts the pod furthest over its request first.
+  resources:
+    cpu: ""
+    memory: ""
+
+  # Per-sandbox ephemeral-storage (node-local disk: container rootfs +
+  # emptyDirs, including the DinD docker-state volume). The REQUEST caps how
+  # many sandbox pods the scheduler stacks onto one node
+  # (nodeAllocatableEphemeral / request); the LIMIT makes the kubelet evict
+  # one runaway sandbox instead of the node going NotReady (TKAI-349). The
+  # limit also bounds the DinD docker-state emptyDir. Set a value to "0" to
+  # disable it. Keep the limit at or above the request.
+  # A 15x burst allowance supports source builds and retained Docker layers.
+  # Node capacity alerts remain necessary when multiple sandboxes burst.
+  ephemeralStorageRequest: "2Gi"
+  ephemeralStorageLimit: "30Gi"
+
+  # Node-local /scratch per sandbox (spec 2026-10-08 Part A). scratchMax "0"
+  # disables scratch. scratchAgentMax bounds what a `task` child may request;
+  # a repo's .valet/prebuild.yaml may declare up to scratchMax.
+  # WARNING: if you set scratchMax, keep scratchAgentMax at or below it, or
+  # the api fails at boot. Example: scratchMax "50Gi" with the default
+  # scratchAgentMax "100Gi" crash-loops; set scratchAgentMax "50Gi" too.
+  # A scratch pod needs a node with that much free local disk. Without a
+  # node pool that fits, the session fails after 10 to 30 minutes Pending
+  # (a cluster autoscaler scale-up extends the wait).
+  # WARNING: keep scratchMax "0" until a local-NVMe scratch node pool
+  # exists. A small scratch request otherwise lands on a node's shared root
+  # disk, and heavy writes there made nodes NotReady (2026-08-28).
+  scratchMax: "0"
+  scratchAgentMax: "100Gi"
+  # Set true once the scratch node pool exists. While scratchMax is above
+  # "0" and this is false, the api logs a WARNING at boot.
+  scratchPoolReady: false
+  # Wakeups and leases (spec Part D). A lease keeps a sandbox awake and
+  # unevictable until its deadline; leaseMaxHours caps every deadline, so
+  # it is also the longest time one background process can hold a node.
+  # Integer knobs take plain digits: hours 1 to 8760, wakeupsPerSession 1
+  # to 1000, watchMaxEventsPerHour 1 to 100000, watchMinIntervalMs 1 to
+  # 86400000. Other values fail at boot.
+  leaseMaxHours: 72
+  timerMaxHours: 720
+  wakeupsPerSession: 20
+  watchMaxEventsPerHour: 120
+  # Shortest time in milliseconds between two watch signal turns.
+  watchMinIntervalMs: 120000
+  # Cap on one background job's log file in the sandbox (a quantity, read
+  # as VALET_JOB_LOG_MAX_BYTES). On a scratch pod the logs live on /scratch
+  # and count against its size. When the logs of all jobs pass the scratch
+  # size, the kubelet evicts the pod, so the cap alone does not protect
+  # /scratch. Keep jobLogMaxBytes below scratchMax and below the scratch a
+  # repo declares. The api fails at boot when jobLogMaxBytes exceeds a
+  # non-zero scratchMax.
+  jobLogMaxBytes: "2Gi"
+
+  # Size of the PERSISTENT /workspace claim each sandbox provisions. This
+  # is the volume that survives pod recreation and hibernation, and it
+  # holds the repo clone and uncommitted work. Node-local scratch (docker
+  # image layers, container rootfs) is bounded by the ephemeral limits
+  # above and does not land here.
+  #
+  # Sizing is one-way per sandbox: a PVC cannot shrink. Changing this
+  # affects only sandboxes created afterwards. Keep the default small — it
+  # is billed on every sandbox PVC in the fleet. When a repo operation
+  # fills the volume (ENOSPC during workspace prep), the api grows that one
+  # PVC on demand instead: it doubles the claim (online gp3 expansion, one
+  # EBS-rate-limited step per ~6h) and retries once, up to
+  # workspaceStorageMax. At the cap the ENOSPC surfaces as a loud startup
+  # failure instead of unbounded growth.
+  #
+  # The grow path is a safety net, not a sizing strategy: EBS allows one
+  # modification per volume per ~6h, so a session that needs several
+  # doublings fails for hours first. Deploys that routinely clone or stage
+  # multi-GiB working trees (large prebuilt bakes) should raise
+  # workspaceStorage so new claims start big enough.
+  workspaceStorage: "1Gi"
+  workspaceStorageMax: "20Gi"
+
+  # How long a suspended sandbox is kept before its workspace volume is
+  # reclaimed. Both windows measure IDLE time, not age: they run from the
+  # session's last activity and restart when it is revived. Reclaiming
+  # resets only the workspace volume — chat history and memories live in
+  # Postgres, and reopening the session provisions a fresh sandbox.
+  #
+  # Children are split out because they are the high-churn class: an
+  # orchestrator fans out hundreds a day, each holding its own PVC, and
+  # most are never revisited. Long-lived sessions (orchestrators,
+  # assistants, top-level sessions) are provisioned rarely and revisited
+  # for weeks, so they keep the longer window.
+  #
+  # Set either to "0" to disable that reclaim (children then get an eager
+  # destroy on settle; long-lived sandboxes are kept until deleted).
+  childRetentionHours: 24
+  hibernatedRetentionHours: 72
+
+  # DEPRECATED. Legacy fallback consulted by unparented sources when nothing
+  # else resolves. Kept for one release; will be removed in a future v2.x.
+  # image:
+  #   repository: ghcr.io/tkhq/valet-sandbox
+  #   tag: latest
+
+  # Local-dev default for the DEPRECATED legacy pin above. Remote deploys
+  # set `sandbox.image: null` — the ConfigMap then omits
+  # VALET_SANDBOX_IMAGE and the api resolves sandboxes through the seeded
+  # per-profile base sources instead.
+  image:
+    # Pull-hosted through the bundled registry (NodePort) so BuildKit base
+    # bakes can FROM the stock image via the push-host rewrite, and so the
+    # stock ref is content-addressed for reconcile. `make k8s-build` pushes
+    # the image here.
+    repository: localhost:30500/valet-sandbox
+    tag: dev
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: true
+  className: traefik
+  # Extra Ingress metadata.annotations (e.g. cert-manager.io/cluster-issuer
+  # on EKS). The traefik router.tls annotation is emitted automatically
+  # only when className is "traefik".
+  annotations: {}
+  host: valet.localdev
+  # TLS terminates at Traefik. Leave secretName empty to use Traefik's
+  # built-in default (self-signed) certificate — fine for the local
+  # reference environment; set a real secretName (from cert-manager or
+  # a manually created TLS secret) for anything beyond that.
+  tls:
+    enabled: true
+    secretName: ""
+
+postgres:
+  # Bundled single-replica postgres:17 StatefulSet. Set to false (or set
+  # externalDatabase.url) to disable it and point the api at managed PG.
+  bundled: true
+  image:
+    repository: postgres
+    tag: "17"
+  storageClassName: "" # "" = cluster default storage class
+  storageSize: 5Gi
+  database: valet
+  user: valet
+  # Blank = chart-generated-with-retain (see templates/postgres-secret.yaml).
+  password: ""
+
+externalDatabase:
+  # When set, disables the bundled postgres StatefulSet/Service/Secret
+  # entirely and the api's DATABASE_URL is this value verbatim.
+  url: ""
+
+registry:
+  # Bundled single-replica `registry:2` StatefulSet (sandbox images v2 plan,
+  # Task 5) — backs the kubernetes ImageBuilder's push target and the
+  # kubernetes sandbox provider's pull target for prebuilt images. Set to
+  # false (or set externalRegistry.url) to disable it and push/pull against
+  # an external registry instead.
+  bundled: true
+  image:
+    repository: registry
+    tag: "2"
+  storageClassName: "" # "" = cluster default storage class
+  # Registry volume size. NOTE: Kubernetes rejects volumeClaimTemplate
+  # changes on an existing StatefulSet. To grow a live cluster's registry:
+  #   1. kubectl patch pvc data-<fullname>-registry-0 -n <sandbox ns> \
+  #        -p '{"spec":{"resources":{"requests":{"storage":"<new size>"}}}}'
+  #      (needs a storage class with allowVolumeExpansion: true)
+  #   2. kubectl delete statefulset <fullname>-registry -n <sandbox ns> \
+  #        --cascade=orphan
+  #   3. Set this value to the same size and helm upgrade (recreates the
+  #      StatefulSet around the kept pod + resized PVC).
+  storageSize: 10Gi
+  # Per-org baked-image cache budget (VALET_PREBUILD_CACHE_BUDGET_GB) the
+  # eviction ceiling enforces. Keep it below storageSize - the api default
+  # (20) exceeds the 10Gi volume, which lets the disk fill before any
+  # eviction fires. Per ORG: a multi-org instance needs (orgs x budget)
+  # < storageSize, or a bigger volume.
+  cacheBudgetGb: 6
+  # The API blocks new bakes below the greater of these free-space reserves.
+  # Use zero or a positive value. Lower this reserve for small volumes.
+  minFreeGb: 5
+  # Must be above 0 and below 100, even when the absolute reserve is zero.
+  minFreePercent: 10
+  health:
+    image:
+      repository: python
+      tag: "3.13-alpine"
+  # NodePort the bundled registry Service is exposed on. This is the PULL
+  # endpoint: sandbox pod image refs use `localhost:<nodePort>`, which kubelet
+  # resolves per-node (a ClusterIP-only Service name is NOT resolvable by the
+  # node's kubelet). BuildKit + retention push/delete over the in-cluster
+  # Service DNS instead (see templates/configmap.yaml's split-host wiring).
+  nodePort: 30500
+  # Nightly registry-garbage-collect CronJob schedule (cron syntax).
+  gcSchedule: "0 3 * * *"
+
+externalRegistry:
+  # When set, disables the bundled registry StatefulSet/Service entirely;
+  # VALET_PREBUILD_REGISTRY (pull) and VALET_PREBUILD_REGISTRY_PUSH (push) both
+  # carry this value verbatim (no push/pull split for an external registry) and
+  # VALET_PREBUILD_REGISTRY_INSECURE is NOT set (defaults to pushing/pulling
+  # over TLS, standard for a real external registry).
+  #
+  # RETENTION LIMITATION: prebuild image retention (pruning stale prebuilt
+  # images beyond the newest 2 per config) currently wires NO registry
+  # credentials. It works against the bundled in-cluster registry, but for an
+  # external registry the retention manifest-DELETE would require auth — so
+  # retention is SKIPPED (with a logged warning) against an external registry.
+  # Stale images accumulate there until credentialed retention lands (a
+  # follow-up); prune them out of band for now.
+  url: ""
+  # Name of an existing `kubernetes.io/dockerconfigjson` Secret (created out
+  # of band — this chart does not create it) in `sandbox.namespace`, used as
+  # `imagePullSecrets` on sandbox pods that pull a prebuilt image from this
+  # registry. Ignored when `url` is unset.
+  pullSecret: ""
+  # Optional endpoint with the bundled probe's filesystem-byte JSON contract.
+  # An unavailable configured endpoint blocks new bakes. Empty means capacity is unknown.
+  healthUrl: ""
+
+podJanitor:
+  # Nightly CronJob that deletes Failed pods in the release and sandbox
+  # namespaces — see templates/pod-janitor-cronjob.yaml for the rationale.
+  enabled: true
+  # After the registry GC (03:00) so the nightly jobs don't contend.
+  schedule: "30 3 * * *"
+  image:
+    repository: rancher/kubectl
+    tag: v1.31.0
+
+build:
+  # BuildKit Job resource requests/limits (moby/buildkit:rootless container).
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+  # Job.spec.activeDeadlineSeconds — a build stuck past this long is killed
+  # and reported failed rather than running forever.
+  activeDeadlineSeconds: 1800
+  # Soft in-process cap (KubernetesImageBuilder) on simultaneously
+  # outstanding BuildKit Jobs; extra builds queue FIFO.
+  concurrency: 1
+  # Bakes run setup commands that an org admin or a repo controls, so treat
+  # every build pod as untrusted. Build pods carry the label
+  # valet.dev/workload: untrusted-build for a NetworkPolicy to select.
+  # nodeSelector and tolerations place them on an isolated, tainted node pool.
+  # Empty keeps the scheduler's choice. See the cluster-side requirements in
+  # docs/specs/2026-08-02-sandbox-reconcile-design.md.
+  # Example:
+  #   nodeSelector: { valet.dev/pool: builds }
+  #   tolerations:
+  #     - { key: valet.dev/build, operator: Exists, effect: NoSchedule }
+  nodeSelector: {}
+  tolerations: []
+
+observability:
+  # Bundled local observability stack (grafana/otel-lgtm: OTel collector +
+  # Tempo + Loki + Mimir + Grafana in one container). The api exports engine
+  # traces to it via OTLP (agent turns with usage/cost, submission
+  # settlements incl. patch capture, errors, sandbox lifecycle). Storage is
+  # ephemeral — a local-reference/debug stack, not a durable telemetry store.
+  # Set enabled: false for remote deploys, or leave it off and point
+  # otlpEndpoint at an external collector.
+  enabled: true
+  image:
+    repository: grafana/otel-lgtm
+    tag: latest
+  # Grafana UI NodePort: http://localhost:30300 on the local cluster.
+  grafanaNodePort: 30300
+  resources: {}
+  # When set, the api exports OTLP to this URL instead of the bundled
+  # stack's in-cluster Service (useful with enabled: false + an external
+  # collector). Must be the HTTP (4318) OTLP endpoint base URL.
+  otlpEndpoint: ""
+
+helmTest:
+  enabled: true
+  image: curlimages/curl:8.11.0

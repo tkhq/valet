@@ -16,6 +16,13 @@
   "files": [],
   "references": [
     { "path": "./packages/shared" },
+    { "path": "./packages/browser-runtime" },
+    { "path": "./packages/engine" },
+    { "path": "./packages/workflow" },
+    { "path": "./packages/store-postgres" },
+    { "path": "./packages/sandbox-local" },
+    { "path": "./packages/sandbox-docker" },
+    { "path": "./packages/sandbox-kubernetes" },
     { "path": "./packages/sdk" },
     { "path": "./packages/plugin-github" },
     { "path": "./packages/plugin-slack" },
@@ -23,23 +30,37 @@
     { "path": "./packages/plugin-gmail" },
     { "path": "./packages/plugin-google-calendar" },
     { "path": "./packages/plugin-google-workspace" },
-    { "path": "./packages/plugin-granola" },
     { "path": "./packages/plugin-linear" },
-    { "path": "./packages/plugin-pylon" },
     { "path": "./packages/plugin-typefully" },
     { "path": "./packages/plugin-notion" },
+    { "path": "./packages/plugin-openai" },
     { "path": "./packages/plugin-stripe" },
     { "path": "./packages/plugin-cloudflare" },
     { "path": "./packages/plugin-figma" },
     { "path": "./packages/plugin-sentry" },
-    { "path": "./packages/plugin-socket" },
     { "path": "./packages/plugin-deepwiki" },
-    { "path": "./packages/plugin-turnkey-docs" },
-    { "path": "./packages/plugin-grafana" },
+    { "path": "./packages/plugin-pr-review" },
     { "path": "./packages/plugin-email-auth" },
     { "path": "./packages/plugin-google-auth" },
     { "path": "./packages/plugin-telegram" },
-    { "path": "./packages/usage-audit" },
-    { "path": "./packages/worker" }
+    { "path": "./packages/plugin-browser" },
+    { "path": "./packages/plugin-workflows" },
+    { "path": "./packages/plugin-valet" },
+    { "path": "./packages/plugin-sandbox-tunnels" },
+    { "path": "./packages/plugin-assistants" },
+    { "path": "./packages/plugin-memory" },
+    { "path": "./packages/plugin-native-documents" },
+    { "path": "./packages/plugin-security" },
+    { "path": "./packages/plugin-turnkey" },
+    { "path": "./packages/sandbox-gateway" },
+    { "path": "./packages/api" },
+    // Deliberately LAST, after api and every plugin-*: about fifteen
+    // packages export only dist, the api has no project references of its
+    // own, and root reference ORDER is what builds them before their
+    // importers on a fresh clone (see the ci.yml Test job comment). eval
+    // references api, so an earlier position drags the api build ahead of
+    // the plugins and fails fresh-clone typechecks with TS2307 on
+    // dist-exporting plugins.
+    { "path": "./packages/eval" }
   ]
 }

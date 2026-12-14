@@ -5,22 +5,33 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "valet": {
+    "plugin": "./dist/plugin.js"
+  },
   "exports": {
-    "./actions": "./src/actions/index.ts"
+    "./plugin": {
+      "types": "./dist/plugin.d.ts",
+      "default": "./dist/plugin.js"
+    },
+    "./oauth": {
+      "types": "./dist/oauth.d.ts",
+      "default": "./dist/oauth.js"
+    }
   },
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
+    "@valet/engine": "workspace:*",
     "@valet/plugin-slack": "workspace:*",
-    "@valet/sdk": "workspace:*",
-    "@valet/shared": "workspace:*",
-    "zod": "^3.22.4"
+    "typebox": "^1.1.24"
   },
   "devDependencies": {
+    "@hono/node-server": "^1.13.0",
+    "hono": "^4.3.0",
     "typescript": "^5.3.3",
-    "vitest": "^4.1.8"
+    "vitest": "^4.0.18"
   }
 }

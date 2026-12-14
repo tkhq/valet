@@ -1,6 +1,12 @@
 import { tool } from "@opencode-ai/plugin"
 import { formatOutput } from "./_format"
-import { formatNoToolsWithWarningsMessage, formatToolWarningLines, type ToolWarning } from "./_tool_warnings"
+
+interface ToolWarning {
+  service: string
+  displayName: string
+  reason: string
+  message: string
+}
 
 export default tool({
   description:
@@ -22,7 +28,7 @@ export default tool({
       if (args.service) params.set("service", args.service)
       if (args.query) params.set("query", args.query)
       const qs = params.toString()
-      const url = `http://127.0.0.1:9001/api/tools${qs ? `?${qs}` : ""}`
+      const url = `http://localhost:9000/api/tools${qs ? `?${qs}` : ""}`
 
       const res = await fetch(url)
       if (!res.ok) {
@@ -34,13 +40,17 @@ export default tool({
       const tools = Array.isArray(data.tools) ? data.tools : []
       const warnings = Array.isArray(data.warnings) ? data.warnings : []
 
-      const warningLines = formatToolWarningLines(warnings)
+      // Build warning lines for integrations with auth failures
+      const warningLines: string[] = []
+      for (const w of warnings) {
+        warningLines.push(`⚠ ${w.displayName}: Authorization expired or failed (${w.reason}) — the user should reauthorize in Settings > Integrations or via the banner in the session UI.`)
+      }
 
       if (tools.length === 0 && warnings.length > 0) {
         return [
           ...warningLines,
           "",
-          formatNoToolsWithWarningsMessage(),
+          "No tools available because all integrations have auth failures. Ask the user to reauthorize their integrations.",
         ].join("\n")
       }
 

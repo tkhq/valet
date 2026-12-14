@@ -48,12 +48,12 @@ Orchestrator workspace volumes use a stable name across session ID rotations: `w
 
 ```python
 DEFAULT_IDLE_TIMEOUT_SECONDS = 15 * 60   # 15 minutes
+MODAL_IDLE_TIMEOUT_BUFFER_SECONDS = 30 * 60  # 30-minute safety buffer
 MAX_TIMEOUT_SECONDS = 24 * 60 * 60  # 24 hours
 OPENCODE_PORT = 4096
 GATEWAY_PORT = 9000
-GATEWAY_INTERNAL_PORT = 9001  # loopback-only; never tunnelled
 NODE_VERSION = "22"
-OPENCODE_VERSION = "1.1.52"
+OPENCODE_VERSION = "1.18.18"
 ```
 
 ## Service Topology
@@ -64,15 +64,12 @@ OPENCODE_VERSION = "1.1.52"
 |------|---------|---------|--------|
 | 4096 | OpenCode server | 0.0.0.0 | Modal encrypted tunnel |
 | 9000 | Auth gateway (Hono/Bun) | 0.0.0.0 | Modal encrypted tunnel |
-| 9001 | Gateway internal API (Hono/Bun) | 127.0.0.1 | Sandbox-local only |
 | 8765 | code-server (VS Code) | 127.0.0.1 | Gateway only |
 | 6080 | noVNC (websockify) | 0.0.0.0 | Gateway only |
 | 7681 | TTYD (web terminal) | 0.0.0.0 | Gateway only |
 | 5900 | x11vnc (raw VNC) | localhost | Internal only |
 
 Modal creates encrypted tunnels for ports 4096 and 9000. All other services are accessed through the gateway on port 9000.
-
-Port 9001 carries the control-plane API and is bound to `127.0.0.1`. It is deliberately excluded from `encrypted_ports`: the routes it serves are unauthenticated, and the loopback bind is what keeps them unreachable from outside the sandbox. Do not add it to the tunnelled port set.
 
 ### Architecture Layers
 
@@ -115,17 +112,12 @@ Data flows bidirectionally: user prompts go DO -> Runner -> OpenCode. Agent resp
 
 ```bash
 export DISPLAY=:99
-export HOME=/workspace
-export TMPDIR=/tmp
-export OPENCODE_RUNTIME_DIR=/tmp/valet-opencode
-export VALET_PERSONA_DIR=/tmp/valet-opencode/persona
-export AGENT_BROWSER_HOME=/tmp/valet-agent-browser
-export AGENT_BROWSER_PROFILE=/workspace/.agent-browser-profile
+export HOME=/root
+export OPENCODE_DB=/workspace/.opencode/state/opencode.db
 ```
 
-Sets display for VNC, keeps the terminal/user home on the durable workspace, and points runner-generated OpenCode/persona files at ephemeral sandbox storage. OpenCode itself is spawned later with XDG paths, `OPENCODE_CONFIG_DIR`, and `OPENCODE_DB` under `OPENCODE_RUNTIME_DIR`.
-
-`agent-browser` is split deliberately: `AGENT_BROWSER_HOME` stays on local `/tmp` because the daemon binds a Unix domain socket there, while `AGENT_BROWSER_PROFILE` stays under `/workspace` so browser cookies and profile data can persist with the workspace volume.
+Sets display for VNC and establishes port constants.
+`start.sh` also ensures `/workspace/.opencode/state` exists before the runner starts so OpenCode's SQLite database lives on the workspace volume instead of ephemeral home-directory storage.
 
 ### Step 2 — VNC Stack
 
@@ -182,8 +174,7 @@ exec bun run src/bin.ts \
   --do-url "${DO_WS_URL}" \
   --runner-token "${RUNNER_TOKEN}" \
   --session-id "${SESSION_ID}" \
-  --gateway-port "9000" \
-  --gateway-internal-port "9001"
+  --gateway-port "9000"
 ```
 
 ### Required Environment Variables
@@ -191,7 +182,7 @@ exec bun run src/bin.ts \
 | Variable | Required | Source | Purpose |
 |----------|----------|--------|---------|
 | `SESSION_ID` | Yes | Modal secrets | Session identifier |
-| `DO_WS_URL` | Yes | Modal secrets | WebSocket URL to SessionAgent DO. The Worker constructs deployed sandbox URLs from `API_PUBLIC_URL`; local development may derive from localhost request URLs. Non-local request hosts and synthetic internal URLs such as workflow dispatch URLs are never trusted as sandbox network origins. |
+| `DO_WS_URL` | Yes | Modal secrets | WebSocket URL to SessionAgent DO |
 | `RUNNER_TOKEN` | Yes | Modal secrets | Auth token for DO connection |
 | `JWT_SECRET` | Yes | Modal secrets | Per-session HMAC key for gateway JWT validation, derived as `HMAC-SHA256(ENCRYPTION_KEY, sessionId)` — the raw `ENCRYPTION_KEY` is never sent to sandboxes (see `auth-access.md`) |
 | `OPENCODE_SERVER_PASSWORD` | Yes | Modal secrets | OpenCode server auth |
@@ -210,12 +201,7 @@ exec bun run src/bin.ts \
 
 ## Auth Gateway
 
-The gateway runs two Hono servers on Bun:
-
-- **Public listener** (port 9000, bound `0.0.0.0`, tunnelled) — JWT-authenticated proxying for the interactive services, dynamic tunnels, and the OpenCode server-to-server proxy.
-- **Internal listener** (port 9001, bound `127.0.0.1`, not tunnelled) — the unauthenticated control-plane API used by OpenCode tools, plus the git credential helper.
-
-The split exists so that reachability and authentication cannot drift apart: anything served on the tunnelled port requires a JWT, and anything unauthenticated is only bound to loopback.
+The gateway is a Hono HTTP server on Bun (port 9000) providing JWT-authenticated proxying and an internal API for OpenCode tools.
 
 ### Authentication Flow
 
@@ -232,23 +218,20 @@ The split exists so that reachability and authentication cannot drift apart: any
 | `/vnc/*` | noVNC/websockify | 6080 |
 | `/ttyd/*` | TTYD | 7681 |
 | `/t/:name/*` | Dynamic tunnel | Registry |
-| `/opencode/*` | OpenCode (server-to-server, called by the DO) | 4096 |
 
 WebSocket connections are also proxied (detected via `upgrade: websocket` header). TTYD WebSocket requires `"tty"` subprotocol. Messages are buffered until backend connection opens.
 
-`/opencode/*` uses a JWT check without session-cookie issuance — the caller is the SessionAgent DO, not a browser. The DO mints a short-lived sandbox JWT with the per-session derived key (`deriveSandboxJwtSecret`) and sends it as a bearer token.
-
 ### Unauthenticated Routes
 
-| Route | Listener | Purpose |
-|-------|----------|---------|
-| `/health` | 9000 (public) | Health check; returns no session data |
-| `/api/*` | 9001 (loopback) | Control-plane API (called by OpenCode tools) |
-| `/git/credentials` | 9001 (loopback) | Git credential helper; additionally gated by a per-session secret |
+| Route | Purpose |
+|-------|---------|
+| `/health` | Health check |
+| `/opencode/*` | Proxy to OpenCode (server-to-server) |
+| `/api/*` | Internal API (called by OpenCode tools) |
 
 ### Internal API Endpoints
 
-These are called by OpenCode custom tools at `http://127.0.0.1:9001/api/*`. Each endpoint routes through `GatewayCallbacks` which delegates to `AgentClient` WebSocket messages to the DO.
+These are called by OpenCode custom tools at `http://localhost:9000/api/*`. Each endpoint routes through `GatewayCallbacks` which delegates to `AgentClient` WebSocket messages to the DO.
 
 **Cross-Session:**
 - `POST /api/spawn-child` — Spawn child session
@@ -322,9 +305,9 @@ Dynamic tunnels allow tools inside the sandbox to expose arbitrary ports:
 Manages the OpenCode server process lifecycle.
 
 **`start()` sequence:**
-1. **writeConfigFiles()**: Write `auth.json` (provider keys, mode 0o600), merge base `opencode.json` with tool toggles, custom instructions, and custom providers, write to `${OPENCODE_RUNTIME_DIR}/config/opencode/opencode.json`.
-2. **copyToolsAndSkills()**: Copy tools, plugins, and skills from `/opencode-config/` to `${OPENCODE_RUNTIME_DIR}/config/opencode/`. For orchestrators: remove `complete_session.ts` and `notify_parent.ts`. Non-orchestrator sessions keep `complete_session`, but the tool prompt requires a clean working tree, pushed commits, and a PR for code changes before use.
-3. **spawnProcess()**: `Bun.spawn(["opencode", "serve", "--port", "4096"], { cwd: workspaceDir, env: { ...process.env, OPENCODE_CONFIG_DIR, OPENCODE_DB, OPENCODE_DISABLE_PROJECT_CONFIG: "true" } })`. OpenCode still edits `/workspace`, but ignores stale generated config under `/workspace/.opencode`.
+1. **writeConfigFiles()**: Write `auth.json` (provider keys, mode 0o600), merge base `opencode.json` with tool toggles, custom instructions, and custom providers, write to `{workspace}/.opencode/opencode.json`.
+2. **copyToolsAndSkills()**: Copy tools from `/opencode-config/tools/` to workspace `.opencode/tools/`. For orchestrators: remove `complete_session.ts` and `notify_parent.ts`. Copy skills directories recursively.
+3. **spawnProcess()**: `Bun.spawn(["opencode", "serve", "--port", "4096"], { cwd: workspaceDir, env: { ...process.env, OPENCODE_DB: "/workspace/.opencode/state/opencode.db" } })`. Monitors for unexpected exit.
 4. **waitForHealth()**: Poll `http://localhost:4096/health` every 1s, up to 60 retries.
 
 **Config hot-reload (`applyConfig()`):** Serialized via promise chain. Compares new config via JSON stringify — only restarts if something changed. Restart: SIGTERM, 5s grace, SIGKILL, then fresh `start()`.
@@ -338,17 +321,13 @@ Thread channels (`"thread:<threadId>"`) additionally reuse the persisted `sessio
 
 **Prompt flow:**
 1. Receive prompt from DO (messageId, content, model, author, attachments, channel context).
-2. Resolve attachment references by fetching `/api/sessions/:id/runner-attachment` with the runner token:
-   - `valet-prompt-blob://attachment/<sessionId>/<blobId>` streams a large HTTP-uploaded prompt attachment from R2. The Worker creates these refs before forwarding `/prompt` to the DO so `prompt_queue` never stores multi-MB base64 strings.
-   - `valet-prompt-attachment://<messageId>/<index>` fetches an attachment from the DO prompt queue. The DO uses this fallback when the prompt payload would exceed the safe DO→Runner WebSocket frame size but is still small enough to remain inline in DO storage.
-3. Finalize any pending response on the channel.
-4. Ensure channel has an OpenCode session (create via `POST /session` if needed).
-5. Build model failover chain from `modelPreferences`.
-6. Transcribe audio attachments via whisper.cpp if present. Audio preprocessing happens before the OpenCode sync prompt timeout starts, so `ffmpeg` conversion and `whisper-cli` transcription each drain subprocess output and enforce their own ceilings (`VALET_AUDIO_FFMPEG_TIMEOUT_MS`, default 60s; `VALET_AUDIO_WHISPER_TIMEOUT_MS`, default 120s). The runner uses `VALET_WHISPER_MODEL_PATH` when set, otherwise `/models/whisper/ggml-base.en.bin`. If the model is missing, or if conversion/transcription times out or fails, the runner strips the raw audio from the OpenCode payload and continues with the original prompt text plus a diagnostic fallback note instead of leaving the channel busy indefinitely.
-7. Materialize PDF attachments to `/workspace/.valet/attachments` by default (or `VALET_PROMPT_ATTACHMENT_DIR` when set): the runner writes the original `.pdf`, parses text with LiteParse, writes a sibling `.txt` when parsing succeeds, strips the raw PDF attachment, and appends a concise note telling the agent it can read the parsed text file from disk.
-8. Send `agentStatus: thinking` to DO.
-9. POST `/session/:id/message` to OpenCode with attributed content and model selection.
-10. Finalize the turn from the sync response, supplemented by SSE deltas that arrived while the request was in flight.
+2. Finalize any pending response on the channel.
+3. Ensure channel has an OpenCode session (create via `POST /session` if needed).
+4. Build model failover chain from `modelPreferences`.
+5. Transcribe audio attachments via whisper.cpp if present.
+6. Send `agentStatus: thinking` to DO.
+7. POST `prompt_async` to OpenCode with attributed content and model selection.
+8. Return immediately — response arrives via SSE.
 
 **SSE event consumption (`consumeEventStream()`):**
 - Connects to `/global/event` (fallback: `/event`).
@@ -358,10 +337,9 @@ Thread channels (`"thread:<threadId>"`) additionally reuse the persisted `sessio
   - `message.part.updated` (tool): sends `message.part.tool-update` with status changes.
   - `session.idle`: finalizes the response turn.
   - `session.error`: detects retriable provider errors, attempts model failover.
-  - `session.status=retry`: if OpenCode repeatedly retries with no assistant output, tool activity, or provider error, the runner aborts the stuck sync request and advances the model failover chain.
   - `permission.asked`: auto-approves all permissions (headless agent).
 
-**Model failover:** When a provider error is detected (rate limit, auth, billing), a sync prompt times out, or OpenCode enters a zero-output provider retry loop, the prompt handler tries the next model in the preferences chain. It resets channel state, sends a `model-switched` notification, and re-dispatches the prompt. If no fallback model remains, the runner finalizes the turn with a user-visible error instead of leaving the session stuck in `WAITING_RUNNER`.
+**Model failover:** When a provider error is detected (rate limit, auth, billing), `attemptModelFailover()` tries the next model in the preferences chain. Resets channel state, sends `model-switched` notification, re-dispatches prompt.
 
 ## WebSocket Protocol (Runner ↔ DO)
 
@@ -376,7 +354,7 @@ Thread channels (`"thread:<threadId>"`) additionally reuse the persisted `sessio
 
 | Type | Purpose | Key Fields |
 |------|---------|-----------|
-| `prompt` | New user prompt | `messageId`, `content`, `model?`, `attachments?`, `modelPreferences?`, `channelType?`, `channelId?`, `opencodeSessionId?`, `threadId?`, `continuationContext?`, author fields. Large attachment `url` values may be `valet-prompt-blob://attachment/<sessionId>/<blobId>` or `valet-prompt-attachment://<messageId>/<index>` references instead of data URLs. |
+| `prompt` | New user prompt | `messageId`, `content`, `model?`, `attachments?`, `modelPreferences?`, `channelType?`, `channelId?`, `opencodeSessionId?`, `threadId?`, `continuationContext?`, author fields |
 | `answer` | Answer to question | `questionId`, `answer` |
 | `stop` | Shutdown signal | — |
 | `abort` | Cancel current operation | `channelType?`, `channelId?` |
@@ -416,7 +394,7 @@ Thread channels (`"thread:<threadId>"`) additionally reuse the persisted `sessio
 | `self-terminate` | Self-terminate session |
 | `memory-read/write/delete` | Memory operations |
 | `create-pr` / `update-pr` | GitHub PR operations |
-| `pr-created` / `files-changed` / `child-session` / `title` | State update broadcasts; `child-session` carries `threadId` when the spawn originated from an orchestrator thread |
+| `pr-created` / `files-changed` / `child-session` / `title` | State update broadcasts |
 | `workflow-list/run/sync/update/delete` | Workflow operations |
 | `channel-reply` | Reply to external channel |
 | `task-create/list/update` | Task operations |
@@ -464,11 +442,9 @@ Supports hibernation recovery — if DO hibernates mid-turn, `recoverTurnFromSQL
    - Command: `/bin/bash /start.sh`
    - Encrypted ports: `[4096, 9000]`
    - Timeout: 24 hours max
-   - No Modal `idle_timeout`: Valet owns idle hibernation in the SessionAgent DO. Modal's sandbox idle detection does not count the runner's outbound WebSocket or OpenCode work, so setting `idle_timeout` can kill active agents.
+   - Idle timeout: user timeout + 30-minute buffer
    - Volumes: workspace (`/workspace`), whisper models (`/models/whisper`)
 5. Retrieve tunnel URLs from `sandbox.tunnels`.
-
-SessionAgent DO records when each live sandbox starts. If the runner disappears with `sandbox_lost` near the 24-hour Modal hard timeout, the DO emits a loud `console.error` and a `session.recovery` analytics event with summary `modal_sandbox_hard_timeout_edge`.
 
 ### Tunnel URL Structure
 
@@ -492,8 +468,7 @@ await sandbox.terminate.aio()
 return image.object_id
 ```
 
-Raises `SandboxAlreadyFinishedError` if sandbox already exited before the snapshot call.
-Recognized Modal snapshot failures, including image creation timeouts and "failed to create image" errors, are surfaced as `SandboxSnapshotFailedError` so the Worker can terminate the session cleanly instead of leaving it in `error`.
+Raises `SandboxAlreadyFinishedError` if sandbox already exited (e.g., Modal idle timeout).
 
 ### Restore
 
@@ -501,11 +476,11 @@ Uses `modal.Image.from_id(snapshot_image_id)` as base image, creates new sandbox
 
 ## OpenCode Configuration
 
-Base config at `docker/opencode/opencode.json`. The Runner merges this with runtime config (custom providers, tool toggles, instructions) and writes the final config to `${OPENCODE_RUNTIME_DIR}/config/opencode/opencode.json`.
+Base config at `docker/opencode/opencode.json`. The Runner merges this with runtime config (custom providers, tool toggles, instructions) and writes the final config to `{workspace}/.opencode/opencode.json`.
 
 ### Custom Tools (68 tools)
 
-All tools communicate through the gateway's internal listener at `http://127.0.0.1:9001/api/*`:
+All tools communicate through the gateway at `http://localhost:9000/api/*`:
 
 ```
 OpenCode tool -> HTTP -> Gateway (/api/*) -> GatewayCallbacks -> AgentClient -> WebSocket -> DO
@@ -553,7 +528,7 @@ Messages sent by the runner while the WebSocket is disconnected are queued in an
 - Full internal API for OpenCode tool communication
 - Dynamic tunnel registration and proxying
 - Runner initialization with OpenCode management
-- Ephemeral OpenCode config/state under `OPENCODE_RUNTIME_DIR`, with thread continuation recovered through the DO when a sandbox restarts
+- OpenCode SQLite persistence on the workspace volume via `OPENCODE_DB`
 - V2 parts-based streaming protocol with hibernation recovery
 - Per-channel OpenCode session architecture
 - Persisted thread-session adoption with fallback-only continuation injection

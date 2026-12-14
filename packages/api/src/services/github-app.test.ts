@@ -1,0 +1,814 @@
+/**
+ * GitHub App core service tests (GitHub/repo integration plan, Task 3).
+ * Covers: JWT claims + signature (verified with the keypair's own public
+ * half), config round-trip through the shared `credentials` row, discovery
+ * upsert/removal/linkedUserId matching, installation-token cache behavior at
+ * the 5-minute margin (incl. re-mint + suspended exclusion), and
+ * webhook-URL sync (incl. the guard that leaves an environment-supplied app
+ * alone).
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { generateKeyPairSync, verify } from "node:crypto";
+import { eq } from "drizzle-orm";
+import type { AppDb } from "../lib/drizzle.js";
+import { freshTestPgDb } from "../test-helpers/pg-test-db.js";
+import { startGithubFixture, type GithubFixture } from "../test-helpers/github-fixture.js";
+import { PgCredentialStore } from "../plugins/credential-store.js";
+import { decryptSecret, deriveSecretKey } from "../lib/secret-crypto.js";
+import { orgs, users, githubInstallations } from "../schema/index.js";
+import {
+  buildAppConfig,
+  githubIngressConfig,
+  discoverInstallations,
+  loadAppConfig,
+  loadAppConfigWithSource,
+  mintAppJwt,
+  mintInstallationToken,
+  parsePrivateKeyPem,
+  resolveGithubAppEnvConfig,
+  saveAppConfig,
+  syncAllAppWebhookUrls,
+  syncAppWebhookUrl,
+  verifyAppCredential,
+  type GithubAppConfig,
+  type GithubAppDeps,
+} from "./github-app.js";
+
+const orgId = "org1";
+
+function newRsaKeyPair(): { publicKeyPem: string; privateKeyPem: string } {
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  return { publicKeyPem: publicKey, privateKeyPem: privateKey };
+}
+
+function decodeJwtPart(part: string): Record<string, unknown> {
+  const json = Buffer.from(part, "base64url").toString("utf8");
+  return JSON.parse(json) as Record<string, unknown>;
+}
+
+describe("github-app service", () => {
+  let db: AppDb;
+  let credentials: PgCredentialStore;
+  let fixture: GithubFixture | undefined;
+  const { publicKeyPem, privateKeyPem } = newRsaKeyPair();
+
+  const baseConfig: GithubAppConfig = {
+    appId: "123456",
+    appSlug: "valet-app",
+    oauthClientId: "Iv1.abc123",
+    htmlUrl: "https://github.com/apps/valet-app",
+    oauthClientSecret: "oauth-client-secret",
+    webhookSecret: "webhook-secret",
+    privateKeyPem,
+  };
+
+  beforeEach(async () => {
+    const { pgdb, appDb } = await freshTestPgDb();
+    db = appDb;
+    credentials = new PgCredentialStore(pgdb, deriveSecretKey("test-key"));
+    await db.insert(orgs).values({ id: orgId, name: "Org", createdAt: Date.now() });
+  });
+
+  it("caches live ingress configuration for one minute with App JWT auth", async () => {
+    await saveAppConfig({ credentials }, orgId, baseConfig);
+    const config = { events: ["check_run"], permissions: { checks: "read" } };
+    const http = vi.fn(async () => Response.json(config));
+    let now = 0;
+    const deps = { credentials, env: {}, fetchImpl: http, apiUrl: "https://github.test", now: () => now };
+    expect(await githubIngressConfig(deps, orgId, "acme", "repo")).toEqual(config);
+    expect(await githubIngressConfig(deps, orgId, "acme", "repo")).toEqual(config);
+    expect(http).toHaveBeenCalledTimes(2);
+    expect(http).toHaveBeenCalledWith("https://github.test/repos/acme/repo/installation", expect.objectContaining({ headers: expect.objectContaining({ Authorization: expect.stringMatching(/^Bearer ey/) }) }));
+    now = 60_001;
+    expect(await githubIngressConfig(deps, orgId, "acme", "repo")).toEqual(config);
+    expect(http).toHaveBeenCalledTimes(4);
+  });
+
+  it("reads granted settings and detects pending owner approval", async () => {
+    await saveAppConfig({ credentials }, orgId, baseConfig);
+    const granted = { events: ["status"], permissions: { statuses: "read" } };
+    const requested = { events: ["status", "check_run"], permissions: { statuses: "read", checks: "read" } };
+    const http = vi.fn(async (input: string | URL | Request) => Response.json(String(input).endsWith("/installation") ? granted : requested));
+    expect(await githubIngressConfig({ credentials, env: {}, fetchImpl: http }, orgId, "acme", "repo"))
+      .toEqual({ ...granted, pendingApproval: true });
+  });
+
+  it("accepts grants broader than the requested permission", async () => {
+    await saveAppConfig({ credentials }, orgId, baseConfig);
+    const http = vi.fn(async (input: string | URL | Request) => Response.json({ events: ["check_run"], permissions: { checks: String(input).endsWith("/installation") ? "write" : "read" } }));
+    expect(await githubIngressConfig({ credentials, env: {}, fetchImpl: http }, orgId, "acme", "repo"))
+      .toEqual({ events: ["check_run"], permissions: { checks: "write" } });
+  });
+
+  it("keeps known granted settings when requested settings cannot be read", async () => {
+    await saveAppConfig({ credentials }, orgId, baseConfig);
+    const granted = { events: ["status"], permissions: { statuses: "read" } };
+    const http = vi.fn(async (input: string | URL | Request) => {
+      if (String(input).endsWith("/app")) throw new Error("network");
+      return Response.json(granted);
+    });
+    expect(await githubIngressConfig({ credentials, env: {}, fetchImpl: http }, orgId, "acme", "repo")).toEqual(granted);
+  });
+
+  it("bypasses a cached negative configuration after approval", async () => {
+    await saveAppConfig({ credentials }, orgId, baseConfig);
+    let approved = false;
+    const http = vi.fn(async () => Response.json(approved ? { events: ["check_run"], permissions: { checks: "read" } } : { events: [], permissions: {} }));
+    const d = { credentials, env: {}, fetchImpl: http };
+    expect((await githubIngressConfig(d, orgId, "acme", "repo"))?.events).toEqual([]);
+    approved = true;
+    expect((await githubIngressConfig(d, orgId, "acme", "repo"))?.events).toEqual([]);
+    expect((await githubIngressConfig(d, orgId, "acme", "repo", true))?.events).toEqual(["check_run"]);
+    expect(http).toHaveBeenCalledTimes(4);
+  });
+
+  it("isolates granted configuration caches by repository", async () => {
+    await saveAppConfig({ credentials }, orgId, baseConfig);
+    const http = vi.fn(async () => Response.json({ events: [], permissions: {} }));
+    const d = { credentials, env: {}, fetchImpl: http };
+    await githubIngressConfig(d, orgId, "acme", "one");
+    await githubIngressConfig(d, orgId, "acme", "two");
+    expect(http).toHaveBeenCalledTimes(4);
+  });
+
+  it("logs configuration read failures without exception contents", async () => {
+    await saveAppConfig({ credentials }, orgId, baseConfig);
+    const log = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const http = vi.fn(async () => { throw new Error("secret-token-in-provider-error"); });
+      expect(await githubIngressConfig({ credentials, env: {}, fetchImpl: http }, orgId, "acme", "repo")).toBeNull();
+      expect(log).toHaveBeenCalledWith("[github-app] granted ingress configuration read failed");
+      expect(JSON.stringify(log.mock.calls)).not.toContain("secret-token");
+    } finally { log.mockRestore(); }
+  });
+
+  it("returns unknown ingress readiness without App credentials", async () => {
+    const http = vi.fn(async () => Response.json({}));
+    expect(await githubIngressConfig({ credentials, env: {}, fetchImpl: http }, orgId, "acme", "repo")).toBeNull();
+    expect(http).not.toHaveBeenCalled();
+  });
+
+  it("returns unknown ingress readiness on a failed configuration read", async () => {
+    await saveAppConfig({ credentials }, orgId, baseConfig);
+    const http = vi.fn(async () => { throw new Error("network"); });
+    expect(await githubIngressConfig({ credentials, env: {}, fetchImpl: http }, orgId, "acme", "repo")).toBeNull();
+  });
+
+  afterEach(async () => {
+    await fixture?.close();
+    fixture = undefined;
+  });
+
+  function deps(overrides: Partial<GithubAppDeps> = {}): GithubAppDeps {
+    return {
+      db,
+      credentials,
+      key: deriveSecretKey("cache-key"),
+      apiUrl: fixture?.url,
+      ...overrides,
+    };
+  }
+
+  describe("mintAppJwt", () => {
+    it("mints an RS256 JWT with iat/exp/iss claims verifiable against the app's public key", () => {
+      const token = mintAppJwt(baseConfig);
+      const [headerB64, payloadB64, sigB64] = token.split(".");
+      expect(headerB64).toBeDefined();
+      expect(payloadB64).toBeDefined();
+      expect(sigB64).toBeDefined();
+
+      const header = decodeJwtPart(headerB64);
+      expect(header).toEqual({ alg: "RS256", typ: "JWT" });
+
+      const payload = decodeJwtPart(payloadB64);
+      const nowSec = Math.floor(Date.now() / 1000);
+      expect(payload.iss).toBe(baseConfig.appId);
+      expect(payload.iat).toBeLessThanOrEqual(nowSec - 59);
+      expect(payload.iat).toBeGreaterThanOrEqual(nowSec - 65);
+      expect(payload.exp).toBe((payload.iat as number) + 600);
+      expect(payload.exp as number).toBeLessThanOrEqual(nowSec + 545);
+
+      const signingInput = `${headerB64}.${payloadB64}`;
+      const signature = Buffer.from(sigB64, "base64url");
+      const ok = verify("RSA-SHA256", Buffer.from(signingInput, "utf8"), publicKeyPem, signature);
+      expect(ok).toBe(true);
+    });
+
+    it("also accepts PKCS#1 private keys (createPrivateKey handles both formats)", () => {
+      const { privateKey } = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs1", format: "pem" },
+      });
+      const token = mintAppJwt({ ...baseConfig, privateKeyPem: privateKey });
+      expect(token.split(".")).toHaveLength(3);
+    });
+  });
+
+  describe("loadAppConfig / saveAppConfig", () => {
+    it("returns null when no app is configured", async () => {
+      const config = await loadAppConfig({ credentials }, orgId);
+      expect(config).toBeNull();
+    });
+
+    it("round-trips a saved config byte-for-byte through the shared credential row", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      const loaded = await loadAppConfig({ credentials }, orgId);
+      expect(loaded).toEqual(baseConfig);
+    });
+
+    it("stores the three secrets encrypted at rest (not equal to plaintext in the raw row)", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      const raw = await credentials.get({ type: "org", id: orgId }, "github_app");
+      expect(raw?.apiKey).toBe(baseConfig.privateKeyPem); // decrypted by the store on read
+      // The store's own contract tests cover the at-rest encryption; here we
+      // just confirm the field mapping round-trips through the real store.
+      expect(raw?.accessToken).toBe(baseConfig.oauthClientSecret);
+      expect(raw?.refreshToken).toBe(baseConfig.webhookSecret);
+      expect(raw?.metadata).toEqual({
+        appId: baseConfig.appId,
+        appSlug: baseConfig.appSlug,
+        oauthClientId: baseConfig.oauthClientId,
+        htmlUrl: baseConfig.htmlUrl,
+      });
+    });
+  });
+
+  describe("resolveGithubAppEnvConfig", () => {
+    const fullEnv: NodeJS.ProcessEnv = {
+      GITHUB_APP_ID: "654321",
+      GITHUB_APP_SLUG: "valet-env-app",
+      GITHUB_APP_CLIENT_ID: "Iv1.env123",
+      GITHUB_APP_CLIENT_SECRET: "env-client-secret",
+      GITHUB_APP_WEBHOOK_SECRET: "env-webhook-secret",
+      GITHUB_APP_PRIVATE_KEY: privateKeyPem,
+    };
+
+    it("returns null when no GITHUB_APP_* variable is set", () => {
+      expect(resolveGithubAppEnvConfig({})).toBeNull();
+    });
+
+    it("builds a full config from the env, deriving htmlUrl from the slug", () => {
+      const config = resolveGithubAppEnvConfig(fullEnv);
+      expect(config).toEqual({
+        appId: "654321",
+        appSlug: "valet-env-app",
+        oauthClientId: "Iv1.env123",
+        htmlUrl: "https://github.com/apps/valet-env-app",
+        oauthClientSecret: "env-client-secret",
+        webhookSecret: "env-webhook-secret",
+        privateKeyPem,
+      });
+    });
+
+    it("accepts a base64-encoded private key PEM", () => {
+      const env = { ...fullEnv, GITHUB_APP_PRIVATE_KEY: Buffer.from(privateKeyPem, "utf8").toString("base64") };
+      expect(resolveGithubAppEnvConfig(env)?.privateKeyPem).toBe(privateKeyPem);
+    });
+
+    it("defaults the webhook secret to empty when GITHUB_APP_WEBHOOK_SECRET is unset", () => {
+      const { GITHUB_APP_WEBHOOK_SECRET: _omitted, ...rest } = fullEnv;
+      expect(resolveGithubAppEnvConfig(rest)?.webhookSecret).toBe("");
+    });
+
+    it("derives htmlUrl from GITHUB_URL for GitHub Enterprise hosts", () => {
+      const env = { ...fullEnv, GITHUB_URL: "https://github.example.com" };
+      expect(resolveGithubAppEnvConfig(env)?.htmlUrl).toBe("https://github.example.com/apps/valet-env-app");
+    });
+
+    it("throws and names the missing variables when the env config is partial", () => {
+      const env: NodeJS.ProcessEnv = { GITHUB_APP_ID: "654321" };
+      expect(() => resolveGithubAppEnvConfig(env)).toThrowError(/GITHUB_APP_PRIVATE_KEY/);
+      expect(() => resolveGithubAppEnvConfig(env)).toThrowError(/GITHUB_APP_CLIENT_SECRET/);
+    });
+
+    it("throws when ONLY the optional webhook secret is set (a stray var is a misconfiguration, not 'unset')", () => {
+      const env: NodeJS.ProcessEnv = { GITHUB_APP_WEBHOOK_SECRET: "stray" };
+      expect(() => resolveGithubAppEnvConfig(env)).toThrowError(/GITHUB_APP_ID/);
+    });
+
+    it("throws with a corrective message when the private key is neither PEM nor base64 PEM", () => {
+      const env = { ...fullEnv, GITHUB_APP_PRIVATE_KEY: "not-a-key" };
+      expect(() => resolveGithubAppEnvConfig(env)).toThrowError(/GITHUB_APP_PRIVATE_KEY/);
+    });
+
+    it("builds the same config as buildAppConfig does from the same parts", () => {
+      // One assembler serves both config paths. If they ever diverge, an app
+      // connected through the admin route stores a shape the env path cannot
+      // read, and only production finds out.
+      expect(resolveGithubAppEnvConfig(fullEnv)).toEqual(
+        buildAppConfig(
+          {
+            appId: "654321",
+            appSlug: "valet-env-app",
+            oauthClientId: "Iv1.env123",
+            oauthClientSecret: "env-client-secret",
+            webhookSecret: "env-webhook-secret",
+            privateKeyPem,
+          },
+          {},
+        ),
+      );
+    });
+  });
+
+  describe("parsePrivateKeyPem", () => {
+    it("passes a raw PEM through and decodes a base64 one", () => {
+      expect(parsePrivateKeyPem(privateKeyPem)).toBe(privateKeyPem);
+      expect(parsePrivateKeyPem(Buffer.from(privateKeyPem, "utf8").toString("base64"))).toBe(privateKeyPem);
+    });
+
+    it("returns null for anything that is neither", () => {
+      expect(parsePrivateKeyPem("not-a-key")).toBeNull();
+      expect(parsePrivateKeyPem("")).toBeNull();
+      // Valid base64 that decodes to something which is not a PEM.
+      expect(parsePrivateKeyPem(Buffer.from("hello there", "utf8").toString("base64"))).toBeNull();
+    });
+  });
+
+  describe("verifyAppCredential", () => {
+    const credential = { appId: "4242", privateKeyPem };
+
+    it("reports the app GitHub answers for, authenticating with the App JWT", async () => {
+      fixture = startGithubFixture({
+        getApp: () => ({
+          body: { id: 4242, slug: "existing-app", client_id: "Iv1.existing", html_url: "https://github.com/apps/existing-app", installations_count: 2 },
+        }),
+      });
+      const check = await verifyAppCredential({ apiUrl: fixture.url }, credential);
+      expect(check).toEqual({
+        ok: true,
+        app: {
+          appId: "4242",
+          appSlug: "existing-app",
+          htmlUrl: "https://github.com/apps/existing-app",
+          oauthClientId: "Iv1.existing",
+          installationsCount: 2,
+        },
+      });
+      expect(fixture.calls.find((c) => c.path === "/app")?.authHeader).toMatch(/^Bearer /);
+    });
+
+    it("names the fix when GitHub refuses the credential", async () => {
+      fixture = startGithubFixture({ getApp: () => ({ status: 401, body: { message: "Bad credentials" } }) });
+      const check = await verifyAppCredential({ apiUrl: fixture.url }, credential);
+      expect(check.ok).toBe(false);
+      if (check.ok) throw new Error("expected the check to fail");
+      expect(check.error).toContain("GitHub rejected this App ID and private key");
+    });
+
+    it("reports a server-side GitHub failure as retryable, not as a bad credential", async () => {
+      fixture = startGithubFixture({ getApp: () => ({ status: 503, body: { message: "unavailable" } }) });
+      const check = await verifyAppCredential({ apiUrl: fixture.url }, credential);
+      expect(check.ok).toBe(false);
+      if (check.ok) throw new Error("expected the check to fail");
+      expect(check.error).toContain("503");
+      expect(check.error).toContain("try again");
+    });
+
+    it("never throws when GitHub is unreachable", async () => {
+      const check = await verifyAppCredential(
+        { apiUrl: "http://127.0.0.1:1", fetchImpl: () => Promise.reject(new Error("connect ECONNREFUSED")) },
+        credential,
+      );
+      expect(check.ok).toBe(false);
+      if (check.ok) throw new Error("expected the check to fail");
+      expect(check.error).toContain("Could not reach GitHub");
+    });
+
+    it("never throws on a private key that is a PEM but not an RSA key", async () => {
+      fixture = startGithubFixture();
+      const check = await verifyAppCredential(
+        { apiUrl: fixture.url },
+        { appId: "4242", privateKeyPem: "-----BEGIN PRIVATE KEY-----\nnonsense\n-----END PRIVATE KEY-----\n" },
+      );
+      expect(check.ok).toBe(false);
+      if (check.ok) throw new Error("expected the check to fail");
+      expect(check.error).toContain("Generate a new private key");
+      // Refused locally — GitHub was never asked.
+      expect(fixture.calls).toHaveLength(0);
+    });
+
+    it("refuses an app record with no app id", async () => {
+      fixture = startGithubFixture({ getApp: () => ({ body: { slug: "no-id-here" } }) });
+      const check = await verifyAppCredential({ apiUrl: fixture.url }, credential);
+      expect(check.ok).toBe(false);
+      if (check.ok) throw new Error("expected the check to fail");
+      expect(check.error).toContain("no app id");
+    });
+  });
+
+  describe("loadAppConfig env fallback", () => {
+    const envConfig: NodeJS.ProcessEnv = {
+      GITHUB_APP_ID: "654321",
+      GITHUB_APP_SLUG: "valet-env-app",
+      GITHUB_APP_CLIENT_ID: "Iv1.env123",
+      GITHUB_APP_CLIENT_SECRET: "env-client-secret",
+      GITHUB_APP_WEBHOOK_SECRET: "env-webhook-secret",
+      GITHUB_APP_PRIVATE_KEY: privateKeyPem,
+    };
+
+    it("falls back to the env config when the org has no github_app credential row", async () => {
+      const config = await loadAppConfig({ credentials, env: envConfig }, orgId);
+      expect(config?.appId).toBe("654321");
+      expect(config?.privateKeyPem).toBe(privateKeyPem);
+    });
+
+    it("prefers the stored credential row over the env fallback", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      const config = await loadAppConfig({ credentials, env: envConfig }, orgId);
+      expect(config).toEqual(baseConfig);
+    });
+
+    it("reports the config source alongside the config", async () => {
+      const fromEnv = await loadAppConfigWithSource({ credentials, env: envConfig }, orgId);
+      expect(fromEnv?.source).toBe("environment");
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      const fromRow = await loadAppConfigWithSource({ credentials, env: envConfig }, orgId);
+      expect(fromRow?.source).toBe("org");
+      expect(await loadAppConfigWithSource({ credentials, env: {} }, orgId)).toEqual(fromRow);
+    });
+  });
+
+  describe("discoverInstallations", () => {
+    it("returns [] when no app is configured for the org", async () => {
+      const result = await discoverInstallations(deps(), orgId);
+      expect(result).toEqual([]);
+    });
+
+    it("upserts installations, authenticates with the App JWT, and marks suspended installations", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      fixture = startGithubFixture({
+        listInstallations: () => ({
+          body: [
+            { id: 111, account: { login: "acme", type: "Organization" }, repository_selection: "all", suspended_at: null },
+            { id: 222, account: { login: "someuser", type: "User" }, repository_selection: "selected", suspended_at: "2026-01-01T00:00:00Z" },
+          ],
+        }),
+      });
+
+      const rows = await discoverInstallations(deps(), orgId);
+      expect(rows).toHaveLength(2);
+
+      const acme = rows.find((r) => r.installationId === 111);
+      expect(acme).toMatchObject({
+        orgId,
+        accountLogin: "acme",
+        accountType: "Organization",
+        repositorySelection: "all",
+        suspended: false,
+        linkedUserId: null,
+      });
+
+      const someuser = rows.find((r) => r.installationId === 222);
+      expect(someuser).toMatchObject({
+        accountLogin: "someuser",
+        suspended: true,
+      });
+
+      expect(fixture.calls).toHaveLength(1);
+      const call = fixture.calls[0];
+      expect(call.path).toBe("/app/installations");
+      expect(call.authHeader).toMatch(/^Bearer /);
+      // App-JWT auth, not an installation token — decode and check `iss`.
+      const jwt = call.authHeader?.slice("Bearer ".length) ?? "";
+      const payload = decodeJwtPart(jwt.split(".")[1]);
+      expect(payload.iss).toBe(baseConfig.appId);
+    });
+
+    it("follows Link: rel=\"next\" pagination before computing upserts/deletions", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      // Seed a pre-existing row for an installation (333) that is genuinely
+      // absent from BOTH pages of the new response — it must be deleted.
+      await db.insert(githubInstallations).values({
+        id: "ghi_stale",
+        orgId,
+        installationId: 333,
+        accountLogin: "stale",
+        accountType: "Organization",
+        repositorySelection: "all",
+        suspended: false,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      // The Link "next" URL is only known once startGithubFixture returns a
+      // port; the handler closure reads `fixture.url` lazily at request time
+      // (after assignment below), so a single start suffices.
+      fixture = startGithubFixture({
+        listInstallations: (query) => {
+          if (query.page === "2") {
+            return {
+              body: [
+                { id: 222, account: { login: "page2user", type: "User" }, repository_selection: "all", suspended_at: null },
+              ],
+            };
+          }
+          return {
+            body: [
+              { id: 111, account: { login: "page1user", type: "Organization" }, repository_selection: "all", suspended_at: null },
+            ],
+            headers: {
+              link: `<${fixture?.url}/app/installations?per_page=100&page=2>; rel="next"`,
+            },
+          };
+        },
+      });
+
+      const rows = await discoverInstallations(deps(), orgId);
+      const installationIds = rows.map((r) => r.installationId).sort();
+      expect(installationIds).toEqual([111, 222]);
+
+      const allRows = await db.select().from(githubInstallations).where(eq(githubInstallations.orgId, orgId));
+      const remainingIds = allRows.map((r) => r.installationId).sort();
+      expect(remainingIds).toEqual([111, 222]); // 333 (genuinely absent) is deleted, 111/222 survive
+
+      expect(fixture.calls).toHaveLength(2);
+      expect(fixture.calls[0].query.page).toBeUndefined();
+      expect(fixture.calls[1].query.page).toBe("2");
+    });
+
+    it("removes rows whose installation is absent from a later response", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      let installationsBody: unknown[] = [
+        { id: 111, account: { login: "acme", type: "Organization" }, repository_selection: "all", suspended_at: null },
+        { id: 222, account: { login: "someuser", type: "User" }, repository_selection: "all", suspended_at: null },
+      ];
+      fixture = startGithubFixture({ listInstallations: () => ({ body: installationsBody }) });
+
+      await discoverInstallations(deps(), orgId);
+      let allRows = await db.select().from(githubInstallations).where(eq(githubInstallations.orgId, orgId));
+      expect(allRows).toHaveLength(2);
+
+      installationsBody = [
+        { id: 111, account: { login: "acme", type: "Organization" }, repository_selection: "all", suspended_at: null },
+      ];
+      await discoverInstallations(deps(), orgId);
+      allRows = await db.select().from(githubInstallations).where(eq(githubInstallations.orgId, orgId));
+      expect(allRows).toHaveLength(1);
+      expect(allRows[0].installationId).toBe(111);
+    });
+
+    it("links a personal installation to the member whose verified GitHub id matches the account id", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      await db.insert(users).values([
+        { id: "user1", name: "User One", email: "u1@example.com" },
+        { id: "user2", name: "User Two", email: "u2@example.com" },
+      ]);
+      // The connect callback saved user1's id; the login is stale after a rename.
+      await credentials.save(
+        { type: "user", id: "user1" },
+        "github",
+        { type: "oauth2", accessToken: "user-token", metadata: { login: "old-name", githubId: "77" } },
+      );
+      // user2 pasted a token that names the installation's login, with no verified id.
+      await credentials.save(
+        { type: "user", id: "user2" },
+        "github",
+        { type: "oauth2", accessToken: "pasted", metadata: { login: "someuser" } },
+      );
+      fixture = startGithubFixture({
+        listInstallations: () => ({
+          body: [
+            { id: 111, account: { login: "acme", id: 78, type: "Organization" }, repository_selection: "all", suspended_at: null },
+            { id: 222, account: { login: "someuser", id: 77, type: "User" }, repository_selection: "all", suspended_at: null },
+          ],
+        }),
+      });
+
+      const rows = await discoverInstallations(deps(), orgId);
+      const linked = Object.fromEntries(rows.map((row) => [row.installationId, row.linkedUserId]));
+      expect(linked).toEqual({ 111: null, 222: "user1" });
+    });
+  });
+
+  describe("syncAppWebhookUrl", () => {
+    const publicUrl = "https://tunnel-abc.trycloudflare.com";
+    const expectedHookUrl = `${publicUrl}/webhooks/github-app`;
+    const deadHookUrl = "https://tunnel-dead.trycloudflare.com/webhooks/github-app";
+
+    /** A `GITHUB_APP_*` app supplied by a deployment or shared by a team —
+     * the config source this must never sync. */
+    const sharedEnvApp: NodeJS.ProcessEnv = {
+      GITHUB_APP_ID: "654321",
+      GITHUB_APP_SLUG: "valet-shared-dev",
+      GITHUB_APP_CLIENT_ID: "Iv1.env123",
+      GITHUB_APP_CLIENT_SECRET: "env-client-secret",
+      GITHUB_APP_WEBHOOK_SECRET: "env-webhook-secret",
+      GITHUB_APP_PRIVATE_KEY: privateKeyPem,
+    };
+
+    /** `deps()` with an EMPTY env, so a `GITHUB_APP_*` value in the
+     * developer's own environment cannot change the config source under
+     * test. */
+    function syncDeps(env: NodeJS.ProcessEnv = {}): GithubAppDeps {
+      return deps({ env });
+    }
+
+    function patchCalls(f: GithubFixture) {
+      return f.calls.filter((c) => c.method === "PATCH" && c.path === "/app/hook/config");
+    }
+
+    it("patches the webhook URL when GitHub holds a different one, with App JWT auth", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      fixture = startGithubFixture({ getHookConfig: () => ({ body: { url: deadHookUrl } }) });
+
+      await syncAppWebhookUrl(syncDeps(), orgId, publicUrl);
+
+      const patches = patchCalls(fixture);
+      expect(patches).toHaveLength(1);
+      expect(patches[0].body).toEqual({ url: expectedHookUrl });
+      // App-JWT auth, not an installation token — decode and check `iss`.
+      const jwt = patches[0].authHeader?.slice("Bearer ".length) ?? "";
+      expect(decodeJwtPart(jwt.split(".")[1]).iss).toBe(baseConfig.appId);
+    });
+
+    it("sets the URL on an app created with no webhook at all", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      // A manifest built without `hook_attributes` (no public URL at
+      // creation) leaves GitHub reporting `url: null`.
+      fixture = startGithubFixture({ getHookConfig: () => ({ body: { url: null } }) });
+
+      await syncAppWebhookUrl(syncDeps(), orgId, publicUrl);
+
+      expect(patchCalls(fixture)).toHaveLength(1);
+      expect(patchCalls(fixture)[0].body).toEqual({ url: expectedHookUrl });
+    });
+
+    it("does nothing for an app that came from the environment — another instance owns it", async () => {
+      // No credential row for the org, so the config resolves to the
+      // `GITHUB_APP_*` fallback and the source is "environment". Syncing it
+      // would steal the team's shared app on every local boot.
+      fixture = startGithubFixture({ getHookConfig: () => ({ body: { url: deadHookUrl } }) });
+
+      await syncAppWebhookUrl(syncDeps(sharedEnvApp), orgId, publicUrl);
+
+      expect(patchCalls(fixture)).toHaveLength(0);
+      expect(fixture.calls).toHaveLength(0); // not even the read
+    });
+
+    it("makes no write when GitHub already holds this instance's URL", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      fixture = startGithubFixture({ getHookConfig: () => ({ body: { url: expectedHookUrl } }) });
+
+      await syncAppWebhookUrl(syncDeps(), orgId, publicUrl);
+
+      expect(patchCalls(fixture)).toHaveLength(0);
+      expect(fixture.calls).toHaveLength(1); // the read, and nothing else
+    });
+
+    it("does nothing, and never clears the URL, when this instance has no public URL", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      fixture = startGithubFixture({ getHookConfig: () => ({ body: { url: deadHookUrl } }) });
+
+      await syncAppWebhookUrl(syncDeps(), orgId, undefined);
+
+      expect(fixture.calls).toHaveLength(0);
+    });
+
+    it("logs and continues when the PATCH fails", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      fixture = startGithubFixture({
+        getHookConfig: () => ({ body: { url: deadHookUrl } }),
+        updateHookConfig: () => ({ status: 422, body: { message: "Hook url is not supported" } }),
+      });
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      try {
+        await expect(syncAppWebhookUrl(syncDeps(), orgId, publicUrl)).resolves.toBeUndefined();
+        expect(errors).toHaveBeenCalledTimes(1);
+      } finally {
+        errors.mockRestore();
+      }
+      expect(patchCalls(fixture)).toHaveLength(1);
+    });
+
+    it("syncAllAppWebhookUrls covers every org that owns an app row", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      fixture = startGithubFixture({ getHookConfig: () => ({ body: { url: deadHookUrl } }) });
+
+      await syncAllAppWebhookUrls(syncDeps(), publicUrl);
+
+      expect(patchCalls(fixture)).toHaveLength(1);
+      expect(patchCalls(fixture)[0].body).toEqual({ url: expectedHookUrl });
+    });
+  });
+
+  describe("mintInstallationToken", () => {
+    async function seedInstallation(overrides: Partial<typeof githubInstallations.$inferInsert> = {}) {
+      await db.insert(githubInstallations).values({
+        id: "ghi_1",
+        orgId,
+        installationId: 999,
+        accountLogin: "acme",
+        accountType: "Organization",
+        repositorySelection: "all",
+        suspended: false,
+        cachedToken: null,
+        cachedTokenExpiresAt: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        ...overrides,
+      });
+    }
+
+    it("returns null when there is no installation for the account login", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      fixture = startGithubFixture();
+      const token = await mintInstallationToken(deps(), orgId, "nobody");
+      expect(token).toBeNull();
+    });
+
+    it("excludes suspended installations", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      await seedInstallation({ suspended: true });
+      fixture = startGithubFixture();
+      const token = await mintInstallationToken(deps(), orgId, "acme");
+      expect(token).toBeNull();
+    });
+
+    it("mints and caches a fresh token, matching the account login case-insensitively", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      await seedInstallation();
+      fixture = startGithubFixture({
+        createInstallationToken: (id) => ({
+          body: { token: `minted-for-${id}`, expires_at: new Date(Date.now() + 3600_000).toISOString() },
+        }),
+      });
+
+      const token = await mintInstallationToken(deps(), orgId, "ACME");
+      expect(token).toBe("minted-for-999");
+      expect(fixture.calls).toHaveLength(1);
+      expect(fixture.calls[0].path).toBe("/app/installations/999/access_tokens");
+      expect(fixture.calls[0].authHeader).toMatch(/^Bearer /);
+
+      const [row] = await db.select().from(githubInstallations).where(eq(githubInstallations.id, "ghi_1"));
+      expect(row.cachedToken).not.toBe(token); // encrypted at rest
+      expect(row.cachedTokenExpiresAt).not.toBeNull();
+    });
+
+    it("returns the cached token without re-minting while more than 5 minutes remain", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      fixture = startGithubFixture();
+      const d = deps();
+      const { encryptSecret } = await import("../lib/secret-crypto.js");
+      await seedInstallation({
+        cachedToken: encryptSecret("cached-token", d.key),
+        cachedTokenExpiresAt: Date.now() + 10 * 60 * 1000, // 10 min out, well past the 5 min margin
+      });
+
+      const token = await mintInstallationToken(d, orgId, "acme");
+      expect(token).toBe("cached-token");
+      expect(fixture.calls).toHaveLength(0);
+    });
+
+    it("re-mints and overwrites the cache when the cached token fails to decrypt (e.g. rekeyed VALET_ENCRYPTION_KEY)", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      const wrongKey = deriveSecretKey("a-completely-different-key");
+      const { encryptSecret } = await import("../lib/secret-crypto.js");
+      await seedInstallation({
+        // Encrypted under a DIFFERENT key than deps().key below — simulates a
+        // rekeyed VALET_ENCRYPTION_KEY or a corrupted row.
+        cachedToken: encryptSecret("undecryptable-token", wrongKey),
+        cachedTokenExpiresAt: Date.now() + 10 * 60 * 1000, // well past the 5 min margin
+      });
+      fixture = startGithubFixture({
+        createInstallationToken: () => ({
+          body: { token: "freshly-minted-token", expires_at: new Date(Date.now() + 3600_000).toISOString() },
+        }),
+      });
+
+      const d = deps();
+      const token = await mintInstallationToken(d, orgId, "acme");
+      expect(token).toBe("freshly-minted-token"); // fell through to a fresh mint, not a throw
+      expect(fixture.calls).toHaveLength(1); // fixture hit
+      expect(fixture.calls[0].path).toBe("/app/installations/999/access_tokens");
+
+      const [row] = await db.select().from(githubInstallations).where(eq(githubInstallations.id, "ghi_1"));
+      expect(decryptSecret(row.cachedToken as string, d.key)).toBe("freshly-minted-token"); // cache replaced, decryptable under the current key
+    });
+
+    it("re-mints once the cached token is within the 5-minute margin", async () => {
+      await saveAppConfig({ credentials }, orgId, baseConfig);
+      const d = deps();
+      const { encryptSecret } = await import("../lib/secret-crypto.js");
+      await seedInstallation({
+        cachedToken: encryptSecret("stale-token", d.key),
+        cachedTokenExpiresAt: Date.now() + 4 * 60 * 1000, // 4 min out, inside the 5 min margin
+      });
+      fixture = startGithubFixture({
+        createInstallationToken: () => ({
+          body: { token: "re-minted-token", expires_at: new Date(Date.now() + 3600_000).toISOString() },
+        }),
+      });
+
+      const token = await mintInstallationToken(deps({ key: d.key }), orgId, "acme");
+      expect(token).toBe("re-minted-token");
+      expect(fixture.calls).toHaveLength(1);
+    });
+  });
+});

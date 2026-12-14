@@ -1,0 +1,56 @@
+{
+  "name": "@valet/engine",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    },
+    "./model-catalog": {
+      "types": "./src/model-catalog.ts",
+      "import": "./src/model-catalog.ts"
+    },
+    "./test-helpers": {
+      "types": "./src/test-helpers/index.ts",
+      "import": "./src/test-helpers/index.ts"
+    },
+    "./wakeups-ids": {
+      "types": "./src/wakeups/ids.ts",
+      "import": "./src/wakeups/ids.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "repl": "tsx bin/repl.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "@opentelemetry/api": "^1.9.1",
+    "@toon-format/toon": "^2.1.0",
+    "@valet/shared": "workspace:*",
+    "sharp": "0.34.5",
+    "typebox": "^1.3.7",
+    "yaml": "^2.9.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.5.0",
+    "@opentelemetry/context-async-hooks": "^2.10.0",
+    "@opentelemetry/sdk-trace-base": "^2.10.0",
+    "@opentelemetry/sdk-trace-node": "^2.10.0",
+    "@types/node": "^20.0.0",
+    "@valet/plugin-github": "workspace:*",
+    "@valet/sandbox-docker": "workspace:*",
+    "@valet/sandbox-local": "workspace:*",
+    "@valet/store-postgres": "workspace:*",
+    "tsx": "^4.0.0",
+    "typescript": "^5.3.3",
+    "vitest": "^4.0.18"
+  }
+}

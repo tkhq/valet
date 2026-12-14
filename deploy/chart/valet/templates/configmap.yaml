@@ -1,0 +1,201 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "valet.fullname" . }}-config
+  labels:
+    {{- include "valet.labels" . | nindent 4 }}
+data:
+  BETTER_AUTH_URL: {{ .Values.api.betterAuthUrl | quote }}
+  {{- if ne (toString .Values.api.pgPoolMax) "" }}
+  # Api-side Postgres pool size — see values.yaml (api.pgPoolMax).
+  VALET_PG_POOL_MAX: {{ .Values.api.pgPoolMax | quote }}
+  {{- end }}
+  {{- if ne (toString .Values.api.pgPoolConnectTimeoutMs) "" }}
+  # Pool-client acquire timeout — see values.yaml (api.pgPoolConnectTimeoutMs).
+  VALET_PG_POOL_CONNECT_TIMEOUT_MS: {{ .Values.api.pgPoolConnectTimeoutMs | quote }}
+  {{- end }}
+  # Injected into every sandbox pod as VALET_API_URL (see
+  # packages/api/src/main.ts / host.ts) — must be reachable FROM a sandbox
+  # pod, unlike BETTER_AUTH_URL (the public ingress hostname). The api
+  # Service's in-cluster DNS name always resolves from any namespace in the
+  # cluster, including .Values.sandbox.namespace.
+  VALET_SANDBOX_API_URL: {{ printf "http://%s-api.%s.svc.cluster.local:%v" (include "valet.fullname" .) .Release.Namespace .Values.service.port | quote }}
+  VALET_SANDBOX_BACKEND: "kubernetes"
+  VALET_SANDBOX_NAMESPACE: {{ .Values.sandbox.namespace | quote }}
+  {{- /* Deprecated legacy default-image pin. Remote deploys set
+       `sandbox.image: null` to omit it entirely — the api then resolves
+       every sandbox through the seeded per-profile base sources. */}}
+  {{- if and .Values.sandbox.image .Values.sandbox.image.repository }}
+  VALET_SANDBOX_IMAGE: {{ printf "%s:%s" .Values.sandbox.image.repository (required "sandbox.image.tag is required when sandbox.image.repository is set" .Values.sandbox.image.tag) | quote }}
+  {{- end }}
+  # The single sandbox base image (used by seedDefaultBasesIfMissing at
+  # boot and as the stock fall-through for every session).
+  VALET_FULL_BASE_IMAGE: {{ .Values.sandbox.fullBaseImage | quote }}
+  VALET_BROWSER_ENABLED: {{ ternary "1" "0" .Values.sandbox.browserEnabled | quote }}
+  VALET_BROWSER_SECCOMP_PROFILE: {{ .Values.sandbox.browserSeccompProfile | quote }}
+  VALET_BROWSER_RUNTIME_STORAGE: {{ .Values.sandbox.browserRuntimeStorage | quote }}
+  {{- if .Values.sandbox.dockerRuntimeClass }}
+  # RuntimeClass with containerd cgroup_writable=true — required for
+  # docker-enabled sandboxes to run containers (see values.yaml).
+  VALET_SANDBOX_DOCKER_RUNTIME_CLASS: {{ .Values.sandbox.dockerRuntimeClass | quote }}
+  {{- end }}
+  {{- if ne (toString .Values.sandbox.resources.cpu) "" }}
+  VALET_SANDBOX_CPU: {{ .Values.sandbox.resources.cpu | quote }}
+  {{- end }}
+  {{- if ne (toString .Values.sandbox.resources.memory) "" }}
+  VALET_SANDBOX_MEMORY: {{ .Values.sandbox.resources.memory | quote }}
+  {{- end }}
+  # Per-sandbox node-disk request/limit (TKAI-349) — see values.yaml.
+  VALET_SANDBOX_EPHEMERAL_STORAGE_REQUEST: {{ .Values.sandbox.ephemeralStorageRequest | quote }}
+  VALET_SANDBOX_EPHEMERAL_STORAGE_LIMIT: {{ .Values.sandbox.ephemeralStorageLimit | quote }}
+  # Persistent /workspace claim size + on-demand growth cap — see
+  # values.yaml. A PVC grows (never shrinks) up to the max when workspace
+  # prep hits ENOSPC.
+  VALET_SANDBOX_WORKSPACE_STORAGE: {{ .Values.sandbox.workspaceStorage | quote }}
+  VALET_SANDBOX_WORKSPACE_MAX: {{ .Values.sandbox.workspaceStorageMax | quote }}
+  # Node-local /scratch per sandbox. See values.yaml (sandbox.scratchMax).
+  VALET_SANDBOX_SCRATCH_MAX: {{ .Values.sandbox.scratchMax | quote }}
+  VALET_SANDBOX_SCRATCH_AGENT_MAX: {{ .Values.sandbox.scratchAgentMax | quote }}
+  # Wakeups and leases. See values.yaml (sandbox.leaseMaxHours).
+  VALET_LEASE_MAX_HOURS: {{ .Values.sandbox.leaseMaxHours | quote }}
+  VALET_TIMER_MAX_HOURS: {{ .Values.sandbox.timerMaxHours | quote }}
+  VALET_WAKEUPS_PER_SESSION: {{ .Values.sandbox.wakeupsPerSession | quote }}
+  VALET_WATCH_MAX_EVENTS_PER_HOUR: {{ .Values.sandbox.watchMaxEventsPerHour | quote }}
+  VALET_WATCH_MIN_INTERVAL_MS: {{ .Values.sandbox.watchMinIntervalMs | quote }}
+  VALET_JOB_LOG_MAX_BYTES: {{ .Values.sandbox.jobLogMaxBytes | quote }}
+  # "1" says the scratch node pool exists. See values.yaml (sandbox.scratchPoolReady).
+  VALET_SANDBOX_SCRATCH_POOL_READY: {{ ternary "1" "0" .Values.sandbox.scratchPoolReady | quote }}
+  # Idle-retention windows before a suspended sandbox's workspace volume is
+  # reclaimed (see values.yaml). Children churn fast and get the short
+  # window; every other session class gets the long one. The api reads the
+  # hibernated window in MINUTES, so the hours value is converted here.
+  VALET_CHILD_SANDBOX_RETENTION_HOURS: {{ .Values.sandbox.childRetentionHours | quote }}
+  VALET_SANDBOX_HIBERNATED_RETENTION_MINUTES: {{ mul .Values.sandbox.hibernatedRetentionHours 60 | quote }}
+  VALET_WEB_DIST_DIR: "/app/web/dist"
+  # Sandbox images v2 plan, Task 5: kubernetes prebuild image builder +
+  # registry wiring. VALET_IMAGE_BUILDER pins the kubernetes builder
+  # explicitly rather than relying on the VALET_SANDBOX_BACKEND-paired
+  # default (providers/image-builder.ts's `defaultBackendFor`) so a future
+  # default-pairing change can't silently disable prebuilds on this chart.
+  VALET_IMAGE_BUILDER: "kubernetes"
+  VALET_REGISTRY_MIN_FREE_GB: {{ .Values.registry.minFreeGb | quote }}
+  VALET_REGISTRY_MIN_FREE_PERCENT: {{ .Values.registry.minFreePercent | quote }}
+  {{- if and .Values.registry.bundled (not .Values.externalRegistry.url) }}
+  # Split PUSH host from PULL host (standard kind/minikube pattern). PULL host
+  # (VALET_PREBUILD_REGISTRY) lands on prebuild-row image refs + sandbox pod
+  # images, which KUBELET pulls via the NODE's resolver — a ClusterIP-only
+  # Service name is unresolvable there, so we use the registry's NodePort on
+  # `localhost` (every node binds the NodePort → works per-node on multi-node
+  # clusters). localhost registries are treated as insecure by default in BOTH
+  # moby AND containerd, so no per-node registry TLS/insecure config is needed.
+  VALET_PREBUILD_REGISTRY: {{ printf "localhost:%v" (.Values.registry.nodePort | default 30500) | quote }}
+  # PUSH host: reachable from BuildKit Job pods (pod-network cluster DNS) and
+  # from the api pod (retention manifest deletes) — the in-cluster Service DNS.
+  VALET_PREBUILD_REGISTRY_PUSH: {{ printf "%s-registry.%s.svc.cluster.local:5000" (include "valet.fullname" .) .Values.sandbox.namespace | quote }}
+  VALET_PREBUILD_REGISTRY_INSECURE: "true"
+  VALET_REGISTRY_HEALTH_URL: {{ printf "http://%s-registry-health.%s.svc.cluster.local:5001/health" (include "valet.fullname" .) .Values.sandbox.namespace | quote }}
+  # Per-org baked-image cache budget. The api default (20 GB) is larger than
+  # the bundled registry volume (registry.storageSize, 10Gi), so the eviction
+  # ceiling could never fire before the disk filled. Keep this value below
+  # registry.storageSize, and remember it is PER ORG — a multi-org instance
+  # needs (orgs x budget) < storageSize, or a bigger volume.
+  VALET_PREBUILD_CACHE_BUDGET_GB: {{ .Values.registry.cacheBudgetGb | quote }}
+  {{- else if .Values.externalRegistry.url }}
+  VALET_PREBUILD_REGISTRY: {{ .Values.externalRegistry.url | quote }}
+  # External registry: no push/pull split — both hosts are the same endpoint.
+  VALET_PREBUILD_REGISTRY_PUSH: {{ .Values.externalRegistry.url | quote }}
+  VALET_PREBUILD_REGISTRY_INSECURE: "false"
+  {{- if .Values.externalRegistry.healthUrl }}
+  VALET_REGISTRY_HEALTH_URL: {{ .Values.externalRegistry.healthUrl | quote }}
+  {{- end }}
+  {{- if .Values.externalRegistry.pullSecret }}
+  VALET_SANDBOX_IMAGE_PULL_SECRET: {{ .Values.externalRegistry.pullSecret | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if or .Values.observability.enabled .Values.observability.otlpEndpoint }}
+  # OTLP trace export (packages/api/src/observability/otel.ts). The api is
+  # env-gated on this var: absent → no SDK started. Default target is the
+  # bundled otel-lgtm stack's in-cluster OTLP/HTTP port.
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.observability.otlpEndpoint | default (printf "http://%s-otel.%s.svc.cluster.local:4318" (include "valet.fullname" .) .Release.Namespace) | quote }}
+  OTEL_SERVICE_NAME: "valet-api"
+  {{- end }}
+  VALET_PREBUILD_BUILD_DEADLINE_SECONDS: {{ .Values.build.activeDeadlineSeconds | quote }}
+  VALET_PREBUILD_BUILD_CPU_REQUEST: {{ .Values.build.resources.requests.cpu | quote }}
+  VALET_PREBUILD_BUILD_CPU_LIMIT: {{ .Values.build.resources.limits.cpu | quote }}
+  VALET_PREBUILD_BUILD_MEMORY_REQUEST: {{ .Values.build.resources.requests.memory | quote }}
+  VALET_PREBUILD_BUILD_MEMORY_LIMIT: {{ .Values.build.resources.limits.memory | quote }}
+  {{- with .Values.build.nodeSelector }}
+  # Places BuildKit Jobs on an isolated build pool (bakes run untrusted code).
+  VALET_PREBUILD_BUILD_NODE_SELECTOR: {{ toJson . | quote }}
+  {{- end }}
+  {{- with .Values.build.tolerations }}
+  VALET_PREBUILD_BUILD_TOLERATIONS: {{ toJson . | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.methods }}
+  AUTH_METHODS: {{ .Values.api.auth.methods | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.primaryMethod }}
+  AUTH_PRIMARY_METHOD: {{ .Values.api.auth.primaryMethod | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.oidcIssuer }}
+  AUTH_OIDC_ISSUER: {{ .Values.api.auth.oidcIssuer | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.oidcClientId }}
+  AUTH_OIDC_CLIENT_ID: {{ .Values.api.auth.oidcClientId | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.oidcName }}
+  AUTH_OIDC_NAME: {{ .Values.api.auth.oidcName | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.oidcDomain }}
+  AUTH_OIDC_DOMAIN: {{ .Values.api.auth.oidcDomain | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.googleClientId }}
+  AUTH_GOOGLE_CLIENT_ID: {{ .Values.api.auth.googleClientId | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.githubClientId }}
+  AUTH_GITHUB_CLIENT_ID: {{ .Values.api.auth.githubClientId | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.trustedOrigins }}
+  AUTH_TRUSTED_ORIGINS: {{ .Values.api.auth.trustedOrigins | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.allowedEmailDomains }}
+  AUTH_ALLOWED_EMAIL_DOMAINS: {{ .Values.api.auth.allowedEmailDomains | quote }}
+  {{- end }}
+  {{- if .Values.api.auth.adminEmails }}
+  AUTH_ADMIN_EMAILS: {{ .Values.api.auth.adminEmails | quote }}
+  {{- end }}
+  {{- with .Values.api.auth.mcp }}
+  {{- /* Rendered only when set. toString keeps a 0 limit, which a bare `if` would drop. */}}
+  {{- if ne (toString .registration) "" }}
+  AUTH_MCP_REGISTRATION: {{ .registration | quote }}
+  {{- end }}
+  {{- if ne (toString .registrationRatePerHour) "" }}
+  AUTH_MCP_REGISTRATION_RATE_PER_HOUR: {{ toString .registrationRatePerHour | quote }}
+  {{- end }}
+  {{- if ne (toString .unconsentedClientCap) "" }}
+  AUTH_MCP_UNCONSENTED_CLIENT_CAP: {{ toString .unconsentedClientCap | quote }}
+  {{- end }}
+  {{- if ne (toString .maxRedirectUris) "" }}
+  AUTH_MCP_MAX_REDIRECT_URIS: {{ toString .maxRedirectUris | quote }}
+  {{- end }}
+  {{- if ne (toString .appSchemes) "" }}
+  AUTH_MCP_APP_SCHEMES: {{ .appSchemes | quote }}
+  {{- end }}
+  {{- end }}
+  {{- with .Values.api.security }}
+  {{- if .outboundUrlAllowlist }}
+  VALET_OUTBOUND_URL_ALLOWLIST: {{ .outboundUrlAllowlist | quote }}
+  {{- end }}
+  {{- if .internalHosts }}
+  VALET_INTERNAL_HOSTS: {{ .internalHosts | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if .Values.api.githubApp.appId }}
+  GITHUB_APP_ID: {{ .Values.api.githubApp.appId | quote }}
+  {{- end }}
+  {{- if .Values.api.githubApp.slug }}
+  GITHUB_APP_SLUG: {{ .Values.api.githubApp.slug | quote }}
+  {{- end }}
+  {{- if .Values.api.githubApp.clientId }}
+  GITHUB_APP_CLIENT_ID: {{ .Values.api.githubApp.clientId | quote }}
+  {{- end }}

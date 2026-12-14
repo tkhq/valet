@@ -5,8 +5,22 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "valet": {
+    "plugin": "./dist/plugin.js"
+  },
   "exports": {
-    "./actions": "./src/actions/index.ts"
+    "./plugin": {
+      "types": "./dist/plugin.d.ts",
+      "default": "./dist/plugin.js"
+    },
+    "./connection": {
+      "types": "./dist/connection.d.ts",
+      "default": "./dist/connection.js"
+    },
+    "./service": {
+      "types": "./dist/service.d.ts",
+      "default": "./dist/service.js"
+    }
   },
   "scripts": {
     "build": "tsc",
@@ -14,12 +28,13 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@valet/engine": "workspace:*",
     "@valet/sdk": "workspace:*",
     "@valet/shared": "workspace:*",
-    "zod": "^3.22.4"
+    "@valet/workflow": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^5.3.3",
-    "vitest": "^4.1.8"
+    "vitest": "^4.0.18"
   }
 }

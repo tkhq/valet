@@ -1,72 +1,33 @@
 # Workflows
 
-> Defines the workflow automation system — workflow definitions (`dag/v1`), trigger types, execution lifecycle on the Cloudflare Workflow interpreter, approval gates, and version history.
+> Defines the workflow automation system — workflow definitions, trigger types, execution lifecycle, step execution engine, approval gates, self-modification proposals, and version history.
 
 ## Scope
 
 This spec covers:
 
-- Workflow definition schema (`dag/v1`) and validation
+- Workflow definition schema and validation
 - Trigger types (webhook, schedule, manual) and routing
-- Draft + published-version lifecycle
-- Execution lifecycle on Cloudflare Workflows (the `ValetWorkflowInterpreter` entrypoint)
-- Approval gates via `workflow_approvals` + `step.waitForEvent` + `instance.sendEvent`
-- Cancellation pipeline and recovery sweeps
+- Execution lifecycle and concurrency control
+- WorkflowExecutorDO behavior (enqueue, resume, cancel)
+- Runner-side step execution engine (all step types)
+- Approval gates and resume mechanism
+- Self-modification proposals (create, review, apply)
+- Version history and rollback
 - Cron schedule evaluation and deduplication
-- Webhook handler with one-time-token auth
+- Webhook handler with variable mapping
 
 ### Boundary Rules
 
-- Does NOT cover the runner gateway. Workflow management is a worker concern (`/api/workflows/*`, `/api/triggers/*`, `/api/executions/*`) and the web UI.
-- Does NOT cover session lifecycle or sandbox management (see [sessions.md](sessions.md)).
-- Does NOT cover the orchestrator's relationship to workflows (see [orchestrator.md](orchestrator.md)).
-
-## Agent Tool Surface
-
-Workflow management is available to sessions through the same remote worker tool path used for integrations:
-
-```text
-list_tools service=workflows
-call_tool workflows:workflows.<action_id> params={...} summary="..."
-```
-
-These are worker-backed actions, not sandbox/OpenCode-native tools. The worker registers `workflows` as an always-enabled no-auth integration package because authorization is the current Valet user plus workflow ownership checks, not a third-party credential row.
-
-Initial actions:
-
-| Action | Risk | Behavior |
-|--------|------|----------|
-| `workflows.list` | low | List current user's workflows with draft/published metadata |
-| `workflows.get` | low | Fetch metadata, published definition, and current draft |
-| `workflows.create` | medium | Create a new user-authored workflow draft |
-| `workflows.save_draft` | medium | Save a mutable `dag/v1` draft and optional UI layout |
-| `workflows.schema` | low | Return node type/schema discovery data for agents |
-| `workflows.validate` | low | Validate a saved draft or supplied definition |
-| `workflows.publish` | high | Publish the current draft into `workflow_definition_versions` |
-| `workflows.test_run` | medium | Execute the draft with sample trigger data |
-| `workflows.get_execution` | low | Inspect an execution, including status, trigger data, outputs, node traces, and approvals |
-
-All actions still flow through action policy resolution and invocation audit rows. `publish` is high-risk so org policy can require human approval before a workflow becomes live.
-
-`workflows.validate` returns grouped validation:
-
-```json
-{ "errors": [], "warnings": [] }
-```
-
-`llm_maxoutput_warning` is advisory and does not block publish; structural errors, invalid environment references, malformed templates, missing provider keys, unavailable LLM models, and graph errors are blocking. LLM provider-key validation resolves built-in provider keys from `org_api_keys` first and Worker env fallback secrets second, matching session env assembly. LLM model IDs are checked against the same resolved model catalog used by settings pages and model pickers; workflow definitions use `provider:model`, while the picker catalog stores `provider/model`, so validation normalizes between those forms. LLM nodes without `outputSchema` use text generation and return `{ response: string }`; LLM nodes with `outputSchema` use text generation plus the shared structured-output parser/repair pipeline and return the validated JSON object. `workflows.save_draft` requires a structurally valid `WorkflowDefinition`, rejects blocking semantic graph errors such as `foreach` items that do not point at typed array outputs, and rejects known-unavailable LLM models before writing the draft; pass `validate: true` to return the same grouped semantic/environment validation result after saving.
-
-The validator fails fast on unknown node types before per-node discriminator validation. Errors enumerate valid node types (`trigger`, `llm`, `tool`, `set`, `if`, `wait`, `approval`, `foreach`, `orchestrator`, `session`, `stop`) and include migration hints for old or incorrect names such as `agent_prompt` → `llm`, `http`/`action` → `tool`, `loop` → `foreach`, and `sleep` → `wait`. `bash` is not a dag/v1 node type.
-
-Node IDs may include hyphens for compatibility with the visual editor. Dot notation only works for identifier-safe IDs, so references to hyphenated IDs must use bracket notation: `{{nodes["tool-1"].data.result}}`.
-
-`if` condition operations are validated by `dataType` before execution. The runtime accepts preferred camelCase operation names plus common snake-case aliases (`is_not_empty` → `isNotEmpty`, `not_equals` → `notEquals`, etc.) so agent-authored drafts do not reach Cloudflare Workflow step retries with unsupported operation names.
+- This spec does NOT cover the OpenCode tools that invoke workflows (those use the gateway internal API documented in [sandbox-runtime.md](sandbox-runtime.md))
+- This spec does NOT cover session lifecycle or sandbox management (see [sessions.md](sessions.md))
+- This spec does NOT cover the orchestrator's relationship to workflows (see [orchestrator.md](orchestrator.md))
 
 ## Data Model
 
 ### `workflows` table
 
-Core workflow definition. Schema in `packages/worker/src/lib/schema/workflows.ts`.
+Core workflow definition.
 
 | Column | Type | Default | Notes |
 |--------|------|---------|-------|
@@ -76,19 +37,17 @@ Core workflow definition. Schema in `packages/worker/src/lib/schema/workflows.ts
 | `name` | text NOT NULL | — | Display name |
 | `description` | text | — | Optional description |
 | `version` | text NOT NULL | `'1.0.0'` | Semver string |
-| `data` | text NOT NULL | — | JSON blob written via `/sync`. After publish, `workflow_definition_versions.definition` is the source of truth for execution. |
+| `data` | text NOT NULL | — | JSON blob: the full workflow definition (steps, constraints, variables, etc.) |
 | `enabled` | boolean | `true` | Whether the workflow can be triggered |
 | `tags` | text | — | JSON array stored as text |
-| `draftDefinition` | text | — | Current draft (`dag/v1`) being edited |
-| `publishedVersionId` | text | — | Points at the active row in `workflow_definition_versions`. Null until first publish. |
-| `ui` | text | — | Editor layout JSON (node positions etc.) |
-| `createdAt`, `updatedAt` | text | `datetime('now')` | ISO datetime |
+| `createdAt` | text | `datetime('now')` | ISO datetime |
+| `updatedAt` | text | `datetime('now')` | ISO datetime |
 
 **Indexes:** unique on `(userId, slug)`.
 
 ### `triggers` table
 
-Schema in `packages/worker/src/lib/schema/workflows.ts`.
+How workflows get invoked.
 
 | Column | Type | Default | Notes |
 |--------|------|---------|-------|
@@ -97,182 +56,167 @@ Schema in `packages/worker/src/lib/schema/workflows.ts`.
 | `workflowId` | text | — | FK to workflows, CASCADE DELETE. **Nullable** for orchestrator-target schedule triggers |
 | `name` | text NOT NULL | — | Display name |
 | `enabled` | boolean | `true` | Active flag |
-| `type` | text NOT NULL | — | `'webhook'` / `'schedule'` / `'manual'` / `'github-app'` |
+| `type` | text NOT NULL | — | `'webhook'` / `'schedule'` / `'manual'` |
 | `config` | text NOT NULL | — | JSON: discriminated union by type |
 | `variableMapping` | text | — | JSON: `Record<string, string>` mapping incoming data to workflow vars |
-| `webhookToken` | text | — | Server-issued one-time token. Set on create / type-transition-to-webhook. Never re-exposed via GET/PATCH. |
-| `lastRunAt`, `createdAt`, `updatedAt` | text | — | Audit fields |
+| `lastRunAt` | text | — | ISO datetime |
+| `createdAt` / `updatedAt` | text | `datetime('now')` | ISO datetime |
 
-Trigger config shapes:
+**Trigger config shapes:**
 
 ```typescript
 type TriggerConfig =
-  | {
-      type: 'webhook'; path: string; method?: 'GET' | 'POST'; secret?: string;
-      headers?: Record<string, string>; rateLimit?: number;
-      /** Set by a repo-scoped template install; see "Repo-pinned code review" below. */
-      github?: { codeReview: true; owner: string; repo: string };
-    }
-  | { type: 'schedule'; cron: string; timezone?: string; target?: 'workflow' | 'orchestrator'; prompt?: string; triggerData?: Record<string, unknown> }
-  | { type: 'manual' }
-  | { type: 'github-app'; owner: string; repo: string; events: string[] };
+  | { type: 'webhook'; path: string; method?: string; secret?: string; headers?: Record<string, string> }
+  | { type: 'schedule'; cron: string; timezone?: string; target?: 'workflow' | 'orchestrator'; prompt?: string }
+  | { type: 'manual' };
 ```
 
-A `github-app` trigger fires from the org GitHub App's event stream rather than a
-per-workflow webhook URL, so there is nothing for the user to configure on the
-repository. Creating one — through `POST /api/triggers` or the template
-`enable-app` route — requires both that the App is installed on `owner` and that
-the caller personally has push or admin rights on `owner/repo`, checked with the
-caller's own linked GitHub token (`assertCallerCanAdministerRepo`). The App's
-installation token is deliberately not used for that check: it can reach every
-repo in the org, which is the thing being guarded against. The check fails
-closed — no linked GitHub identity, a 404, a 403, or read-only rights all reject.
-
-#### Repo-pinned code review
-
-A template may declare its webhook trigger `repoScoped`. Installing such a
-template requires `{ owner, repo }`, runs the same repo-authority check, and
-writes the repository onto the trigger's `config.github`. On delivery the worker
-then refuses any payload naming a different repository (403), and applies the
-same admission policy the App path applies: the author must belong to the
-repository (same-repo branch, or an `author_association` of OWNER / MEMBER /
-COLLABORATOR — a commenter requesting a re-review likewise), and the org and
-repo-owner code-review settings still gate the run. The dispatched
-`trigger.data` is taken from the pin and the admitted decision, not from the
-request body. Both entry points also share the per-trigger 60-second webhook
-rate limit.
-
-Schedule triggers with `target: 'workflow'` may include `triggerData`; these values become the scheduled run's `trigger.data` payload and are validated against the workflow trigger node's `dataSchema`. Schedule triggers with `target: 'orchestrator'` dispatch a prompt to the user's orchestrator session instead of running a workflow — these have a nullable `workflowId`.
-
-### `workflow_definition_versions` table
-
-Append-only history of published definitions. Schema in `packages/worker/src/lib/schema/workflow-definition-versions.ts`.
-
-| Column | Type | Notes |
-|--------|------|-------|
-| `id` | text PK | UUID |
-| `workflowId` | text NOT NULL | FK to workflows, CASCADE DELETE |
-| `version` | integer NOT NULL | Monotonic per workflow |
-| `definition` | text NOT NULL | Full `dag/v1` JSON snapshot |
-| `definitionHash` | text NOT NULL | SHA-256 of the canonical definition |
-| `validationStatus` | text NOT NULL | `'ok'` or `'warning'` (e.g. llm node with no maxOutputTokens) |
-| `publishNote` | text | Optional release note |
-| `ui` | text | Editor layout snapshot at publish time |
-| `createdBy` | text | User id (set null on user delete) |
-| `createdAt` | text | ISO datetime |
-
-`workflows.published_version_id` references the active row; restoring an old version copies its `definition` back into `workflows.draft_definition`.
+Schedule triggers with `target: 'orchestrator'` dispatch a prompt to the user's orchestrator session instead of running a workflow. These have a nullable `workflowId`.
 
 ### `workflow_executions` table
 
-Execution instances. Schema in `packages/worker/src/lib/schema/workflows.ts`.
+Execution instances.
 
 | Column | Type | Default | Notes |
 |--------|------|---------|-------|
-| `id` | text PK | — | UUID — also the Cloudflare Workflow instance id |
+| `id` | text PK | — | UUID |
 | `workflowId` | text | — | FK to workflows, SET NULL on delete |
 | `userId` | text NOT NULL | — | Owner |
 | `triggerId` | text | — | FK to triggers, SET NULL on delete |
 | `status` | text NOT NULL | — | See [State Machine](#state-machine) |
 | `triggerType` | text NOT NULL | — | `'manual'` / `'webhook'` / `'schedule'` |
 | `triggerMetadata` | JSON text | — | Trigger-specific context |
-| `inputs` | JSON text | — | Legacy column name storing the validated `trigger.data` map |
-| `outputs` | JSON text | — | Stop-node outputs by node id (`{ [nodeId]: { outcome, output?, message? } }`) |
-| `error` | text | — | First failure message |
-| `startedAt`, `completedAt` | text | — | ISO datetimes |
-| `definitionSnapshot` | text | — | `dag/v1` JSON at execution-create time — the runtime never re-reads `workflows.data` |
-| `definitionVersionId` | text | — | FK to workflow_definition_versions for production runs |
-| `mode` | text | `'production'` | `'production'` or `'test'` (test-runs come from the draft editor) |
-| `idempotencyKey` | text | — | Unique index on `(workflowId, idempotencyKey)` |
-| `cancelledAt`, `cancelledBy`, `cleanupCompletedAt` | text | — | Cancel audit + cleanup-pipeline completion marker |
+| `variables` | JSON text | — | Input variables for this run |
+| `outputs` | JSON text | — | Outputs after completion |
+| `steps` | JSON text | — | Final step results (denormalized summary) |
+| `error` | text | — | Error message if failed |
+| `startedAt` | text NOT NULL | — | ISO datetime |
+| `completedAt` | text | — | ISO datetime |
+| `workflowVersion` | text | — | Snapshot of version at execution time |
+| `workflowHash` | text | — | SHA-256 hash of workflow data at execution time |
+| `workflowSnapshot` | text | — | Full workflow JSON snapshot |
+| `idempotencyKey` | text | — | Prevents duplicate executions |
+| `runtimeState` | text | — | JSON `RuntimeState` for WorkflowExecutorDO |
+| `resumeToken` | text | — | Set when `status='waiting_approval'` |
+| `attemptCount` | integer | `0` | Dispatch attempt count |
+| `sessionId` | text | — | FK to sessions, SET NULL on delete |
+| `initiatorType` | text | — | `'manual'` / `'schedule'` / `'webhook'` |
+| `initiatorUserId` | text | — | Who triggered the execution |
 
-The Cloudflare Workflow instance id is `id` directly — there is no separate column, the CF instance is registered with the same identifier as the execution row. Both `cancel-cleanup` and the approve-resume hook call `WORKFLOW_INTERPRETER.get(executionId)`.
+**Indexes:** unique on `(workflowId, idempotencyKey)`.
 
-**Indexes:** unique on `(workflowId, idempotencyKey)`; indexed on `status`, `startedAt`.
+### `workflow_execution_steps` table
 
-Sessions spawned by `session` nodes are linked through the `workflow_spawned_sessions` table, not a denormalized column on the execution row. They are workflow-owned: once the execution reaches `completed` or `failed`, the runtime best-effort terminates the spawned sessions and removes successful tracking rows. A scheduled terminal-session sweep retries rows left behind by failed cleanup attempts. Cancellation uses the same table as a retryable backlog.
-
-### `workflow_execution_nodes` table
-
-Per-node trace rows. One row per `(executionId, nodeId[:i:iter])`. Schema in `packages/worker/src/lib/schema/workflow-execution-nodes.ts`.
-
-Statuses: `running` / `waiting_approval` / `waiting_time` / `completed` / `failed` / `skipped`. Trace rows carry `input_preview`, full `output`, `error`, `reason`, `retry_attempts`, `approval_id`, `invocation_id`, durations, and TTL `expires_at` (30d production, 7d test). Input previews and errors are bounded for UI/debug safety; node outputs are stored in full because they are often the workflow artifact consumed while debugging or by later steps.
-
-### `workflow_spawned_sessions` table
-
-Authoritative link from an execution to the sessions it spawned via `session` nodes. Runtime terminal cleanup, the terminal-session retry sweep, and the cancellation pipeline read this table to terminate sandboxes; it is the only source of truth for spawned sessions — no trace-parsing. Successful termination deletes the row immediately. Failed termination leaves the row for retry until `expires_at`; after that, retention cleanup prunes the stale tracking row.
-
-### `workflow_approvals` table
-
-One row per approval gate hit during a workflow execution. Schema in `packages/worker/src/lib/schema/workflow-approvals.ts`.
+Individual step traces.
 
 | Column | Type | Notes |
 |--------|------|-------|
-| `id` | text PK | Deterministic: `approval:<executionId>:<nodeId>[:i:<iter>]` |
-| `executionId` | text | FK to workflow_executions (set null on delete) |
-| `nodeId` | text NOT NULL | Workflow node id |
-| `kind` | text NOT NULL | `'explicit'` (approval node) or `'tool_policy'` (tool require_approval) |
-| `workflowInstanceId` | text NOT NULL | Cloudflare Workflow instance id — used by the approve/deny endpoint's `instance.sendEvent` |
-| `eventType` | text NOT NULL | `'approval_<nodeId>[_i_<iter>]'` — matches the executor's `step.waitForEvent` type |
-| `prompt` | text NOT NULL | Rendered approval prompt |
-| `summary`, `details` | text | Optional human-readable summary + JSON details |
-| `status` | text NOT NULL | `'pending'` / `'approved'` / `'denied'` / `'expired'` / `'cancelled'` |
-| `timeoutAt` | text | Per-row deadline; default 24 h |
-| `resolvedBy`, `resolvedAt`, `cancelledAt` | text | Audit fields |
-| `createdAt`, `updatedAt` | text | Lifecycle timestamps |
+| `id` | text PK | UUID |
+| `executionId` | text NOT NULL | FK to workflow_executions, CASCADE DELETE |
+| `stepId` | text NOT NULL | Step identifier within the workflow |
+| `attempt` | integer NOT NULL | Attempt number |
+| `status` | text NOT NULL | `'pending'` / `'running'` / `'waiting_approval'` / `'completed'` / `'failed'` / `'cancelled'` / `'skipped'` |
+| `inputJson` | JSON text | Step input |
+| `outputJson` | JSON text | Step output |
+| `error` | text | Error message |
+| `startedAt` / `completedAt` | text | ISO datetime |
+
+**Indexes:** unique on `(executionId, stepId, attempt)`. Upserts use `ON CONFLICT DO UPDATE` with COALESCE to preserve existing data.
+
+### `workflow_mutation_proposals` table
+
+Self-modification proposals.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | text PK | UUID |
+| `workflowId` | text NOT NULL | FK to workflows, CASCADE DELETE |
+| `executionId` | text | FK to workflow_executions, SET NULL on delete |
+| `proposedBySessionId` | text | Session that created the proposal |
+| `baseWorkflowHash` | text NOT NULL | Hash of workflow at proposal time (stale detection) |
+| `proposalJson` | text NOT NULL | The proposed new workflow definition |
+| `diffText` | text | Human-readable diff |
+| `status` | text NOT NULL | `'pending'` / `'approved'` / `'rejected'` / `'applied'` / `'failed'` |
+| `reviewNotes` | text | Reviewer comments |
+| `expiresAt` | text | Default 14 days from creation |
+
+### `workflow_version_history` table
+
+Immutable version snapshots.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | text PK | UUID |
+| `workflowId` | text NOT NULL | Reference (not FK — survives workflow deletion) |
+| `workflowVersion` | text | Semver string |
+| `workflowHash` | text NOT NULL | SHA-256 hash of workflow data |
+| `workflowData` | text NOT NULL | Full workflow JSON snapshot |
+| `source` | text NOT NULL | `'sync'` / `'update'` / `'proposal_apply'` / `'rollback'` / `'system'` |
+| `sourceProposalId` | text | If source is `'proposal_apply'` |
+| `notes` | text | Optional description |
+| `createdBy` | text | User ID |
+
+**Indexes:** unique on `(workflowId, workflowHash)` with `ON CONFLICT DO NOTHING` — identical snapshots are never duplicated.
 
 ### `workflow_schedule_ticks` table
 
-Per-trigger cron tick dedupe. Unique index on `(triggerId, tickBucket)` where `tickBucket` is the current minute truncation.
+Deduplication for cron runs.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | text PK | UUID |
+| `triggerId` | text NOT NULL | FK to triggers, CASCADE DELETE |
+| `tickBucket` | text NOT NULL | ISO timestamp truncated to minute: `"2026-02-24T10:30"` |
+
+**Indexes:** unique on `(triggerId, tickBucket)`.
+
+### `pending_approvals` table
+
+Approval gate tracking.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | text PK | UUID |
+| `executionId` | text NOT NULL | Reference |
+| `stepId` | text NOT NULL | Step that requires approval |
+| `message` | text NOT NULL | Approval prompt |
+| `timeoutAt` | text | Optional deadline |
+| `defaultAction` | text | Fallback if timeout |
+| `status` | text | `'pending'` default |
+
+**Note:** This table exists in the schema but is **not actively used**. The current approval mechanism uses `resumeToken` on the execution row directly. This table is scaffolding for a future more elaborate approval system.
 
 ## State Machine
 
 ### Execution Statuses
 
 ```
-PENDING ──────────────> RUNNING            (interpreter enters the wave loop)
+PENDING ──────────────> RUNNING            (WorkflowExecutorDO dispatches to session)
 
-RUNNING ──────────────> COMPLETED          (all nodes succeed)
-        ──────────────> FAILED             (node failure)
+RUNNING ──────────────> COMPLETED          (all steps succeed)
+        ──────────────> FAILED             (step failure or engine error)
         ──────────────> CANCELLED          (user cancellation)
-        ──────────────> WAITING_APPROVAL   (approval / tool-policy node parked on step.waitForEvent)
-        ──────────────> WAITING_TIME       (wait node parked on step.sleep)
+        ──────────────> WAITING_APPROVAL   (approval step reached)
 
-WAITING_APPROVAL ─────> RUNNING            (approve/deny → sendEvent → executor try/finally exits to RUNNING)
-WAITING_TIME     ─────> RUNNING            (step.sleep elapsed)
-RUNNING          ─────> CANCELLING ──────> CANCELLED   (cancel API → instance.terminate → cleanup)
-
-<any active>     ─────> FAILED             (throw escapes the wave loop → interpreter finalizes, then rethrows)
-                 ─────> COMPLETED / FAILED / CANCELLED  (stale-execution sweep, mirroring the dead instance's own state)
+WAITING_APPROVAL ─────> RUNNING            (approved — resumes execution)
+                 ─────> CANCELLED          (denied)
 ```
 
-The terminal write accepts **any** active status as its prior, not just `running`. A run that reaches the end while its row is parked in `waiting_approval` or `waiting_time` must still finalize — being parked is not a cancel signal, and a terminal write that no-ops leaves the row holding a concurrency slot with nothing left to release it.
+Terminal states: `completed`, `failed`, `cancelled`.
 
-Terminal states: `completed`, `failed`, `cancelled`. The `cleanupCompletedAt` column on the execution row marks the cancel pipeline as fully done — see [Cancellation](#cancellation).
+### Proposal Statuses
 
-### Slot Reclamation
-
-Only two places write a terminal status during normal operation: the runtime, from inside the live Cloudflare Workflow instance, and the cancel pipeline. Neither can act once the instance is gone — evicted, killed by a redeploy mid-run, or errored while D1 was unreachable — so two mechanisms cover the gap:
-
-1. **The interpreter's catch.** A throw escaping the wave loop errors the instance permanently, so `run()` finalizes the row as `failed` before rethrowing. The original error is always rethrown unchanged; a failure to finalize is logged rather than raised, so a broken D1 cannot mask the real error.
-2. **The `stale_executions` cron sweep** (`workflows/stale-execution-sweep.ts`), the backstop for instances that never get to run code again. It selects active rows older than a 10-minute floor — long enough to clear the window between the row insert and `WORKFLOW_INTERPRETER.create` — oldest first, and asks the Workflows binding for each instance's state.
-
-   The sweep **fails closed**. It finalizes only on a terminal instance state (`complete` → `completed`, `terminated` → `cancelled`, `errored` → `failed`) or an error that positively identifies the instance as missing (`code 1001`). Any other probe failure leaves the row for the next tick and logs the message verbatim. Elapsed time only bounds the query; the instance decides. This matters because a wrong verdict is unrecoverable — the row would read terminal while the instance kept running, its own terminal write would no-op against the CAS, and the spawned-session sweep would tear down its sandboxes.
-
-   This is also the only mechanism that can reclaim an execution whose workflow row was deleted: `workflow_id` is `ON DELETE SET NULL` and the cancel endpoint resolves through it, so those rows 404 for users and operators alike.
-
-**Parallel-sibling note:** when multiple waiting nodes (e.g. several approval gates) run concurrently under one execution, the row's `status` only reflects the most-recent transition. Per-node status is the source of truth (see `workflow_execution_nodes` trace rows and the `workflow_approvals` table). The stuck-approval sweep filters on `executions.status IN active_statuses` so a parallel race can't hide a missing `sendEvent`.
+```
+PENDING ──────> APPROVED ──────> APPLIED
+        ──────> REJECTED
+                APPROVED ──────> FAILED    (apply failed, e.g. stale hash)
+```
 
 ### Concurrency Limits
 
-Active executions (`pending`, `running`, `waiting_approval`, `waiting_time`) are counted:
-
-- **Per-user limit:** 10 (`PER_USER_EXECUTION_CONCURRENCY_CAP`)
-- **Global limit:** 50 (`GLOBAL_EXECUTION_CONCURRENCY_CAP`)
-
-`cancelling` is intentionally excluded from the active set so a user who just cancelled can immediately start new work — the cron sweep finalizes asynchronously.
-
-The count is per user across **all** their workflows and is not scoped to one workflow, one trigger type, or production runs: draft test runs and executions started by schedules and webhook triggers the user owns all consume the same allowance. `GET /api/executions` filters by a single status and a single `workflowId`, so a per-workflow view of the executions page routinely shows fewer active runs than the cap is counting.
+Active executions (`pending`, `running`, `waiting_approval`) are counted:
+- **Per-user limit:** 5 (default)
+- **Global limit:** 50 (default)
 
 ## API Contract
 
@@ -280,234 +224,299 @@ The count is per user across **all** their workflows and is not scoped to one wo
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/` | List user's workflows (includes `publishedVersionId`) |
-| GET | `/:id` | Get single (by id or slug) |
-| POST | `/sync` | Sync a single workflow from a plugin |
-| POST | `/sync-all` | Full reconciliation sync (deletes workflows not in the incoming set) |
+| GET | `/` | List user's workflows |
+| GET | `/:id` | Get single (by ID or slug) |
+| POST | `/sync` | Sync single workflow from plugin |
+| POST | `/sync-all` | Full reconciliation sync (deletes workflows not in set) |
 | PUT | `/:id` | Update workflow fields |
 | DELETE | `/:id` | Delete workflow and its triggers |
-| GET | `/:id/draft` | Fetch the current draft definition + UI layout |
-| PUT | `/:id/draft` | Save a structurally valid draft; rejects known-unavailable LLM models |
-| POST | `/:id/validate` | Run the validator against the current draft |
-| POST | `/:id/publish` | Publish the draft as a new `workflow_definition_versions` row |
-| POST | `/:id/test-run` | Execute the draft against a sample trigger payload |
-| GET | `/:id/versions` | List published versions |
-| POST | `/:id/versions/:versionId/restore` | Copy an old version back into the draft |
-| GET | `/:id/executions` | Execution history for the workflow |
-| POST | `/:id/executions/:executionId/cancel` | Cancel an execution (nested form) |
-| POST | `/:id/executions/:executionId/approvals/:approvalId/{approve,deny}` | Resolve an approval (nested form) |
+| GET | `/:id/executions` | Execution history for workflow |
+| GET | `/:id/history` | Version history snapshots |
+| GET | `/:id/proposals` | List mutation proposals (filterable by status) |
+| POST | `/:id/proposals` | Create self-modification proposal |
+| POST | `/:id/proposals/:proposalId/review` | Approve or reject proposal |
+| POST | `/:id/proposals/:proposalId/apply` | Apply approved proposal |
+| POST | `/:id/rollback` | Roll back to historical hash |
 
 ### Execution Routes (`/api/executions`)
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/` | List recent executions (filterable by status, workflowId) |
-| GET | `/:id` | Single execution with nodes + approvals + parsed trigger data |
-| GET | `/:id/approvals` | All approvals for an execution (pending + resolved) |
-| POST | `/:id/approvals/:approvalId/approve` | Approve a pending approval (`{ reason? }` body) |
-| POST | `/:id/approvals/:approvalId/deny` | Deny a pending approval (`{ reason? }` body) |
-| POST | `/:id/retry` | Start a new execution from this execution's stored definition snapshot and validated trigger payload (`{ clientRequestId? }` body) |
-| POST | `/:id/cancel` | Cancel an execution |
+| GET | `/` | List executions (filterable by status, workflowId) |
+| GET | `/:id` | Single execution with workflow/trigger names |
+| GET | `/:id/steps` | Normalized step trace with ordering |
+| POST | `/:id/complete` | Report execution completion (from runner) |
+| POST | `/:id/status` | Update execution status |
+| POST | `/:id/approve` | Approve/deny an approval gate |
+| POST | `/:id/cancel` | Cancel execution |
 
 ### Trigger Routes (`/api/triggers`)
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/manual/run` | Run a workflow directly (without a persistent trigger) |
+| POST | `/manual/run` | Run a workflow directly (without trigger) |
 | GET | `/` | List user's triggers |
-| GET | `/:id` | Single trigger (returns `webhookUrl` for webhook type; never echoes the token) |
-| POST | `/` | Create trigger (returns `webhookToken` exactly once when type is webhook) |
-| PATCH | `/:id` | Update trigger (mints + returns a fresh token when transitioning to webhook) |
+| GET | `/:id` | Single trigger (includes webhookUrl for webhook type) |
+| POST | `/` | Create trigger |
+| PATCH | `/:id` | Update trigger |
 | DELETE | `/:id` | Delete trigger |
-| POST | `/:id/enable`, `/:id/disable` | Toggle enabled state |
-| POST | `/:id/run` | Manually fire a trigger; accepts legacy `variables` or `triggerData` |
-| ALL | `/:triggerId/webhook` | Forward-facing webhook endpoint — authenticates via `X-Valet-Trigger-Token` (constant-time compare) |
+| POST | `/:id/enable` | Enable trigger |
+| POST | `/:id/disable` | Disable trigger |
+| POST | `/:id/run` | Manually fire a trigger |
 
-A path-based fallback at `/webhooks/:path` resolves with a constant-time `config.secret` compare for deployments that wired up webhooks before the per-trigger token model. The trigger API and UI surface only the per-trigger token URL.
+### WorkflowExecutorDO Internal Endpoints
 
-## Client UI
+Each execution gets its own DO instance (keyed by `executionId`).
 
-The workflows list is the management surface for creating, opening, and deleting workflows. Each row separates navigation from destructive actions: `Open` enters the canvas editor, while `Delete` requires a confirmation dialog and removes the workflow plus its triggers. The workflow detail page is a full-canvas editor, not a document-style detail page. Its shell is modeled after node automation tools such as n8n: a theme-aware grid canvas fills the primary viewport, the workflow toolbar stays at the top, editor/executions/tests are peer tabs, and add/test controls float over the canvas. The add-node control opens a right-anchored searchable node palette grouped by task category so authors can choose the next action without a blocking centered modal. Selecting a node opens a right-side inspector drawer; clicking empty canvas returns focus to navigation/panning. Raw JSON editing remains available from the inspector, but node-specific parameter editors are the default authoring path.
-
-The toolbar distinguishes draft persistence from live activation. Save draft only updates the editable draft. Publish is a two-click confirmation action that saves, validates, and appends a new `workflow_definition_versions` row before making that row active for triggers. The header badge shows the active published revision when version metadata is available (`Published vN`). The Versions dialog lists published revisions newest-first with the active row marked. Restoring an older revision copies that definition into the editable draft only; triggers continue using the active published version until the restored draft is published again, preserving append-only version history.
-
-Workflow nodes render as compact cards with explicit handles and high-contrast edges in both light and dark mode. Double-clicking an edge removes it from the draft graph. Selecting a non-trigger node reveals an inline delete control; the first click arms the control and the second click removes the node plus connected edges. Client-side data-flow warnings wait for the integration action catalog before reporting schema-dependent node output issues; warnings highlight the affected node and the warning card selects that node when clicked. Template-tag validation errors highlight the affected node in red, while non-blocking data-flow warnings highlight nodes in amber. Tool-created workflows may arrive without saved UI positions; the client runs the deterministic graph layout from `workflow-editor-model.ts` and persists positions back into the draft `ui` block when the draft is saved.
-
-Node parameter fields that accept template strings use the workflow template helper. Typing inside `{{...}}` opens a typeahead sourced from the selected node's transitive upstream trigger/input/node outputs; selecting a suggestion inserts the full expression at the cursor. The same control validates empty, unclosed, and unknown template tags inline so common mistakes are visible before save/publish validation.
-
-LLM-style model fields use the shared model picker backed by `/sessions/available-models`, including user/org preferred model grouping. The picker writes catalog model ids into the node definition and supports clearing back to the runtime default model.
-
-The executions tab is a read-only execution inspector modeled after n8n's execution view. It shows a narrow run list on the left, the workflow graph in the center, and an execution/node detail panel on the right. Selecting a run fetches `GET /api/executions/:id`; active execution details refetch every ~2 seconds until the execution reaches a terminal status so node traces update live without a page refresh. The canvas overlays the latest `workflow_execution_nodes` trace row for each definition node, showing status, duration, skipped nodes, and node errors without changing the draft layout. Selecting a node opens its trace payload in the right panel so users can inspect input previews, outputs, errors, and reasons in graph context. For session nodes, `GET /api/executions/:id` joins `workflow_spawned_sessions` and returns `nodes[].sessionId` while the tracking row exists, letting the inspector link to an in-flight spawned session before the node has produced output. If the selected node has pending workflow approvals, the same panel renders approve/deny actions and invalidates the execution detail after resolution so the graph continues from that point; selecting a `foreach` node also surfaces pending approvals for its body node because those approvals are recorded against the body node id while the canvas selection is the parent foreach node. The panel also exposes Retry, which posts to `/api/executions/:id/retry` and pins the newly-created execution; retry uses the original execution's `definition_snapshot` and stored `trigger.data` payload rather than the current draft/published definition. Starting a test run switches to this tab and pins the newly-created execution while the workflow execution list catches up. The tests tab provides an explicit draft test-run entrypoint; test buttons open `ManualWorkflowDialog`, which renders typed controls from the trigger node's `dataSchema`, sends the parsed values as `triggerData`, saves the current draft, then dispatches `/api/workflows/:id/test-run`. The trigger create/edit dialogs render friendly schedule presets first and preserve cron as the stored contract; unmatched cron expressions fall back to an advanced custom cron field. Orchestrator-target schedule triggers use a large plain textarea editor for long prompts, while workflow-target schedule triggers render the same typed trigger parameter controls and store parsed values in `config.triggerData` for each scheduled execution. The trigger list play button uses the same dialog for workflow-backed triggers and submits `triggerData` to `/api/triggers/:id/run`; orchestrator-only schedule triggers still run directly.
+| Path | Method | Description |
+|------|--------|-------------|
+| `/enqueue` | POST | Start execution — bootstrap session, dispatch to sandbox |
+| `/resume` | POST | Resume after approval — validate token, dispatch or cancel |
+| `/cancel` | POST | Cancel execution — stop session, update D1 |
 
 ## Flows
 
 ### Manual Workflow Run
 
-1. Client calls `POST /api/triggers/manual/run` with `workflowId` (or slug) and optional input variables.
-2. Service resolves the workflow, validates concurrency, and checks idempotency (`manual:{workflowId}:{userId}:{clientRequestId}`).
-3. Service inserts an execution row in `pending` with `definitionSnapshot` set to the published definition.
-4. `env.WORKFLOW_INTERPRETER.create({ id: executionId, params })` spawns the Cloudflare Workflow instance.
-5. The interpreter's `run()` enters the wave loop: `setExecutionStatus('running')` → repeat `pickRunnable` → execute → settle → write trace rows.
-6. Terminal status (`completed` / `failed` / `cancelled`) is written by the runtime with an `allowedPrior` CAS covering every active status, so the row finalizes even if it was parked in `waiting_*`, while a concurrent cancel still wins. If a throw escapes the wave loop instead, the interpreter finalizes the row as `failed` and rethrows; the `stale_executions` sweep covers instances that die without running either path.
-7. For `completed` and `failed` executions whose terminal CAS lands, the runtime best-effort terminates sessions recorded in `workflow_spawned_sessions` with reason `workflow_completed` or `workflow_failed` and deletes rows for successful terminations. Cleanup failures are logged and do not change the workflow result; remaining rows are retried by the scheduled terminal-session sweep.
+1. Client calls `POST /api/triggers/manual/run` with `workflowId` (or slug) and optional variables.
+2. Service resolves workflow, checks concurrency limits.
+3. Checks idempotency key: `manual:{workflowId}:{userId}:{clientRequestId}`.
+4. Creates a workflow session in D1 (purpose `'workflow'`, status `'hibernated'`).
+5. Inserts execution row with status `pending`.
+6. Calls `enqueueWorkflowExecution()` which POSTs to the WorkflowExecutorDO.
+7. DO reads execution + workflow from D1.
+8. DO bootstraps the workflow session: starts a Modal sandbox via the SessionAgent DO.
+9. DO dispatches the workflow payload to the session via `POST http://do/workflow-execute`.
+10. DO updates execution status to `running` and publishes `workflow.execution.enqueued` to EventBus.
+11. Inside the sandbox, the Runner receives the workflow dispatch and invokes the workflow CLI.
+12. The workflow engine executes steps sequentially.
+13. On completion, the Runner calls `POST /api/executions/:id/complete` with status, outputs, and step results.
 
-### Webhook Trigger (forward-facing path)
+### Webhook Trigger
 
-1. External system POSTs to `/api/triggers/:triggerId/webhook` with `X-Valet-Trigger-Token: <token>`.
-2. Handler validates HTTP method (per `config.method`) and constant-time-compares the token against `triggers.webhook_token`.
-3. Per-trigger rate limit check (`config.rateLimit`, default 60/min) via the `trigger_webhook_rate` table.
-4. Builds a trigger envelope (`body`, lowercased `headers`, `query`, `rawQuery`) and applies `variableMapping` to derive the workflow's `trigger.data` payload.
-5. Idempotency key: `webhook:{triggerId}:{deliveryId or bodyHash}`.
-6. Concurrency check, then create execution + Cloudflare Workflow instance.
+1. External system POSTs to `/webhooks/{path}`.
+2. Worker looks up trigger by webhook path.
+3. Verifies HTTP method matches.
+4. Checks signature header presence if secret is configured (existence check only — **no cryptographic verification**).
+5. Parses body, merges query params as `payload.query`.
+6. Applies variable mapping (simple JSONPath: `$.key.nested.path`).
+7. Checks idempotency via `webhook:{triggerId}:{deliveryId or bodyHash}`.
+8. Checks concurrency limits.
+9. Creates workflow session, execution, and enqueues to DO.
 
-### Schedule Trigger (cron)
+### Schedule Trigger (Cron)
 
-1. The worker's `scheduled()` handler fires every minute.
-2. `dispatchScheduledWorkflows()` queries all enabled schedule triggers and matches them against the current minute (timezone-aware).
-3. Per-tick dedupe via `workflow_schedule_ticks` (unique on `(triggerId, tickBucket)`).
-4. **Workflow targets:** checks concurrency, creates an execution, spawns the Cloudflare Workflow instance.
-5. **Orchestrator targets:** dispatches the configured prompt directly to the user's orchestrator session via `dispatchOrchestratorPrompt()`.
-6. The handler also runs a catch-up pass over the last few minutes — transient dispatch failures release the tick claim so the catch-up can retry.
+1. Cloudflare Workers cron trigger fires the `scheduled()` handler.
+2. `dispatchScheduledWorkflows()` queries all enabled schedule triggers with linked workflows.
+3. For each trigger, parses the cron expression and checks if it matches current time (with timezone support).
+4. Deduplication: inserts into `workflow_schedule_ticks` with unique `(triggerId, tickBucket)`. Duplicate inserts are silently ignored.
+5. **Workflow targets:** checks concurrency, creates session, creates execution, enqueues to DO.
+6. **Orchestrator targets:** dispatches prompt directly to the user's orchestrator session via `dispatchOrchestratorPrompt()`.
+7. Updates `lastRunAt` on the trigger.
 
 The cron matcher supports standard 5-field syntax: wildcards (`*`), exact values, ranges (`1-5`), steps (`*/5`), and comma-separated lists.
 
 ### Approval Gate
 
-1. Interpreter hits an `approval` node (or a `tool` node whose policy resolved to `require_approval`).
-2. Executor calls `setExecutionStatus('waiting_approval')` and the shared `requestApproval` helper, which inserts a `workflow_approvals` row and `step.waitForEvent`s on `approval_<nodeId>[_i_<iter>]`.
-3. UI fetches pending approvals via `GET /api/executions/:id/approvals` (or sees them nested under the execution detail) and renders approve/deny actions.
-4. User calls `POST /api/executions/:id/approvals/:approvalId/approve` (or `/deny`, optionally with `{ reason }`).
-5. Worker updates the approval row (CAS on `pending` + `timeoutAt`) and `instance.sendEvent`s to resume the Cloudflare Workflow.
-6. Executor's `try/finally` sets the execution row back to `running` regardless of outcome. The approval node returns approved / throws (deny / cancel / timeout) per `onDeny` policy.
-7. Recovery: if `sendEvent` fails, the cron `sweepStuckApprovals` retries the event for any approval whose execution is still active.
+1. Workflow engine hits an `approval` step.
+2. Engine generates a deterministic `resumeToken` via `sha256(executionId:stepId:attempt)`.
+3. Engine halts with `status: 'needs_approval'` and the resume token.
+4. Runner reports completion to worker with the approval status and token.
+5. Execution status set to `waiting_approval` in D1.
+6. User approves via `POST /api/executions/:id/approve` with `{ approve: true/false, resumeToken }`.
+7. Worker forwards to WorkflowExecutorDO via `POST /resume`.
+8. DO validates the resume token matches.
+9. If approved: ensures session is ready, dispatches resume payload to session DO. Status -> `running`.
+10. If denied: cancels the execution. Status -> `cancelled`.
+11. On resume, the engine **replays from the beginning** — all approval steps before the target token are auto-approved (`replayed: true`). Execution continues after the matched gate.
 
-### Cancellation
+### Self-Modification Proposal
 
-`POST /api/executions/:id/cancel` (or the nested workflow form):
+1. Agent (or user) creates a proposal via `POST /api/workflows/:id/proposals`.
+2. Service validates the workflow allows self-modification (`constraints.allowSelfModification === true`).
+3. Validates `baseWorkflowHash` matches the current workflow's SHA-256 hash (stale detection).
+4. Creates proposal with status `pending`, 14-day expiry.
+5. User reviews: `POST /api/workflows/:id/proposals/:proposalId/review` with `approve` or `reject`.
+6. User applies: `POST /api/workflows/:id/proposals/:proposalId/apply`.
+7. Apply flow:
+   - Re-validates self-modification allowed and proposal is approved.
+   - Checks proposal hasn't expired.
+   - Re-validates `baseWorkflowHash` matches current (concurrent edit detection).
+   - Creates pre-apply version history snapshot.
+   - Updates workflow `data` and bumps patch version.
+   - Marks proposal as `applied`.
+   - Creates post-apply version history snapshot.
 
-1. Pre-check the execution row; reject already-terminal rows.
-2. CAS-update status to `cancelling` (`allowedPrior` = active statuses).
-3. For every still-pending approval row, dispatch a `result: 'cancelled'` event so the executor's `try/finally` exits and tags the trace row as `skipped:cancelled` (instead of running `onDeny`).
-4. Call `instance.terminate()` to abort the Cloudflare Workflow.
-5. Run `runCancellationCleanup` synchronously:
-   1. CAS pending approvals → `cancelled`.
-   2. Terminate spawned sessions (via `workflow_spawned_sessions`) with reason `workflow_cancelled`; successful rows are deleted and failed rows stay behind for retry.
-   3. Drive non-terminal `action_invocations` rows to `failed` with `error='workflow_cancelled'`.
-   4. Write `skipped` trace rows for every node that wasn't already terminal.
-   5. CAS the execution row to `cancelled` + set `cleanup_completed_at`. The CAS allows transitioning from either `cancelling` OR `cancelled`-without-`cleanup_completed_at`, so the cancel API still runs cleanup even when the runtime's terminal write raced ahead.
+### Rollback
 
-Failure anywhere in the pipeline leaves `cleanup_completed_at` null; the cron `sweepStuckCancellations` re-runs the pipeline for any row in `cancelling` OR in `cancelled` without `cleanup_completed_at`. The cancel API itself re-reads the row after `runCancellationCleanup` and reports the actual outcome (`cancelled` only when cleanup finished, `cancelling` otherwise).
+1. User calls `POST /api/workflows/:id/rollback` with `{ workflowHash }`.
+2. Service saves current state as a version history snapshot.
+3. Looks up the target version by hash in version history.
+4. Validates the historical snapshot has a `steps` array.
+5. If already at the target hash: returns `alreadyAtVersion: true`.
+6. Updates workflow data, bumps version, creates rollback snapshot.
 
-## Workflow Definition (`dag/v1`)
+## Step Execution Engine
 
-Definitions are objects with `version: 'dag/v1'`, a `nodes` array, an `edges` array, and an optional `policy` block. Top-level `inputs` is not part of `dag/v1`; typed invocation parameters belong on the reserved `trigger` node's `dataSchema`. See the `WorkflowDefinition` types in `@valet/shared`.
+The runner-side engine (`packages/runner/src/workflow-engine.ts`) executes workflow steps inside the Modal sandbox.
 
-The reserved `trigger` node may declare `dataSchema`, a field map using `WorkflowInputDefinition`. `dataSchema` describes the invocation payload available at `{{trigger.data}}`; manual runs and scheduled workflow triggers render typed controls from this schema and send the parsed values as `triggerData`. Schema fields also become template suggestions like `{{trigger.data.email}}` with scalar/array/object typing.
-
-The visual editor uses the same schema-field builder for trigger `dataSchema` and node `outputSchema` fields. Trigger schemas store `WorkflowInputDefinition` fields directly. LLM, session, and orchestrator output schemas adapt those fields into a JSON Schema object (`type: "object"`, `properties`, and optional `required`) so structured outputs can feed downstream template suggestions and array-aware `foreach` wiring.
-
-Selecting an edge in the visual editor opens a dismissible data-flow inspector. The inspector summarizes typed outputs available from the source node, the target node's inferred input expectation when one exists, the configured expression that binds them, and any validation warning scoped to that edge. Data-flow warnings also highlight the affected edge so authors can inspect the contract mismatch without hunting through the graph.
-
-For editor typeahead and edge inspection, `foreach` nodes expose their runtime result envelope as typed outputs: `{{nodes.<id>.data}}` (object), `{{nodes.<id>.data.items}}` (array), and scalar count fields for `count`, `inputCount`, `truncatedCount`, `completedCount`, `skippedCount`, and `failedCount`. The `items` output is an array of iteration result envelopes (`status`, `data`, `error`), with `data` annotated from the body node output schema when the body action/model declares one.
-
-### Node Types
+### Step Types
 
 | Type | Behavior |
 |------|----------|
-| `trigger` | Reserved source node for the invocation envelope. It returns `WorkflowTriggerPayload` as its node data and lets downstream nodes reference `{{nodes.trigger.data...}}` and `{{trigger...}}`. Optional `dataSchema` documents, validates, and renders typed `trigger.data` fields. |
-| `llm` | LLM completion via the configured provider. Without `outputSchema`, returns `{ response: string }`; with `outputSchema`, returns the validated JSON object. NO_RETRY at the runtime level — author-driven retries via `step.do` config. |
-| `tool` | Worker-side integration action through the same pipeline agent tool calls use. Honors action policy (`allow` / `deny` / `require_approval`). User-credentialed actions that return an auth failure (`401`, `unauthorized`, expired/revoked token text) force-refresh credentials and retry once before failing the node. `credential: 'user' \| 'app'` selects the identity the call acts as: `'user'` (the default) resolves the workflow owner's connected account, `'app'` resolves the org's app/bot credential — GitHub only today — and fails rather than falling back to a person. The value is enumerated in the node schema, so a typo is rejected at save time instead of silently posting under the owner's identity. |
-| `set` | Computes JSON values from templates and surfaces them to downstream nodes via `state.nodes`. |
-| `if` | Branches on a `conditions` array; downstream edges carry `fromOutput: 'true' \| 'false'`. |
-| `wait` | Durable pause via `step.sleep` for a compact duration string (`'5s'`, `'1h'`). |
-| `approval` | Human approval gate via `workflow_approvals` + `step.waitForEvent`. |
-| `foreach` | Iterates over a typed array output. Body is a single node of a permitted subtype (`llm`, `tool`, `set`, `stop`, `orchestrator`, `session`). Optional `maxItems` truncates the input array before execution; when omitted the runtime processes up to 100 items by default. Explicit `maxItems` may be raised up to the workflow policy ceiling, which defaults to the 5000-iteration execution cap. |
-| `orchestrator` | Dispatch a prompt to the user's orchestrator in a fresh automation-origin thread. With `wait.mode: 'until_idle'`, the executor polls that created thread's prompt queue until it has no queued or processing prompts; it does not wait for the long-lived orchestrator session lifecycle to become idle. Waited nodes output the thread's raw final assistant text as `response`, message metadata as `lastMessage`, schema-validated structured data as `output` when `outputSchema` is set, and can opt into `resultMode: 'transcript'`. |
-| `session` | Start or resume a session and run a prompt. With `wait.mode: 'until_idle'`, the executor first honors terminal D1 lifecycle states (`idle`, `hibernated`, `terminated`), then polls `SessionAgentDO /status` for active sessions and resolves when a runner is connected, `runnerBusy` is false, and no prompts are queued. Waited nodes read the session transcript after idle and output the final assistant reply as `response`, plus schema-validated structured data as `output` when `outputSchema` is set. |
-| `stop` | Terminate the workflow with an outcome envelope. |
+| `bash` | Spawns `bash -lc <command>` via `Bun.spawn()`. Configurable timeout (default 120s, max 600s). Output truncated at 64K chars. |
+| `tool` | Delegates to hooks. Falls through to bash for `tool=bash`. |
+| `agent` / `agent_message` | Delegates to hooks provided by the runner integration. Content from `content`, `message`, or `goal` fields. |
+| `conditional` | Evaluates `condition` against variables/outputs, executes `then` or `else` branch. |
+| `parallel` | Executes `steps` array. **Note: actually runs sequentially despite the name.** |
+| `approval` | Generates deterministic resume token, halts execution. |
+| `loop` | Valid in compiler but **no specific execution logic** — falls through to default handler. |
+| `subworkflow` | Valid in compiler but **no specific execution logic** — falls through to default handler. |
 
-### Validator
+### Execution Constraints
 
-`packages/worker/src/lib/workflow-dag/validator.ts` runs structural (Zod) + semantic checks at publish and execution-create time:
+- **Max steps:** 50 (default), configurable via `runtime.policy.maxSteps`.
+- **Output variables:** Steps with `outputVariable` store their output in the context's `outputs` map, accessible by subsequent steps.
 
-- Per-node duplicate id detection (top-level ids share namespace with foreach body ids — the runtime keys `step.do` cache, action invocations, approval ids, and trace rows on `${nodeId}:i:${iter}` with no parent scoping). `trigger` is a reserved source-node id in visual-editor-authored workflows.
-- Edge endpoints MUST reference top-level node ids — edges into/out of foreach body ids are rejected because the runtime's wave loop only registers top-level nodes.
-- foreach body type allowlist + alias shadowing + concurrency ceilings + typed-array source validation for `items`.
-- Template parse for every author-supplied template field.
-- Per-node env checks for llm model availability (provider key configured).
+### Events
 
-`validateTriggerData` validates the invocation payload against the workflow trigger node's `dataSchema` (type / enum / required / default). If no `dataSchema` is declared, arbitrary trigger data is accepted. If a schema is declared, unknown trigger data fields are rejected so manual and scheduled runs cannot drift away from the declared contract.
+The engine emits structured events to a sink: `execution.started`, `step.started`, `step.completed`, `step.failed`, `step.cancelled`, `approval.required`, `approval.approved`, `approval.denied`, `execution.finished`, `execution.resumed`.
 
-## Runtime
+### Workflow CLI
 
-The runtime entrypoint is `ValetWorkflowInterpreter` in `packages/worker/src/workflows/interpreter.ts` — a Cloudflare Workflow class. Each execution becomes a Cloudflare Workflow instance named after the execution id.
+The runner uses a CLI wrapper (`packages/runner/src/workflow-cli.ts`) with these commands:
 
-`runDag()` in `packages/worker/src/workflows/runtime.ts` is the wave loop:
+| Command | Description |
+|---------|-------------|
+| `run` | Execute workflow. Reads JSON from stdin. |
+| `resume` | Resume after approval with `--decision approve\|deny`. |
+| `validate` | Validate workflow definition from file or stdin. |
+| `propose` | **Stub** — returns hardcoded mock proposal. |
 
-1. Compile the definition into incoming/outgoing edge maps and a node id map.
-2. `setExecutionStatus('running')` (CAS from `pending`).
-3. Repeat until no more runnable nodes:
-   - `pickRunnable` — every unsettled node whose every incoming edge is satisfied by a settled parent.
-   - Run up to `policy.maxConcurrentNodes` nodes via `Promise.allSettled`.
-   - For step-driven types (`wait`, `approval`, `tool`, `foreach`, `session`, `orchestrator`) the executor owns its own `step.do` / `step.sleep` / `step.waitForEvent` primitives. For pure/source types (`trigger`, `llm`, `set`, `if`, `stop`) the runtime wraps the executor in a single outer `step.do`.
-   - Each node writes `running` / `waiting_*` / terminal trace rows via `traceWriter.recordTransition`, cached behind `step.do`.
-4. When no nodes remain, mark unreachable children as `skipped` (with the parent's edge-error reason when available), then write the terminal status.
+Exit codes: 0 = success, 10 = input error, 20 = flag error, 40 = execution failure.
 
-Replay determinism comes from `step.do` caching every side effect: D1 writes, clock reads, action invocations, approval row inserts. Hibernate/wake replays the cached outputs without re-issuing side effects.
+### Workflow Compiler
 
-### Trace Emission
+Normalizes and validates definitions before execution:
+- Valid step types: `agent`, `agent_message`, `tool`, `bash`, `conditional`, `loop`, `parallel`, `subworkflow`, `approval`.
+- Assigns IDs to steps lacking them (path-based: `step[0]`, `step[0].then[1]`, etc.).
+- Deep-sorts all objects for canonical hashing.
+- Produces SHA-256 hash of the normalized workflow.
 
-When OTel is enabled (`OTEL_EXPORTER_OTLP_ENDPOINT` set), the interpreter emits an OpenTelemetry trace for the run after the wave loop settles, as a final `otel-emit:<executionId>` `step.do` in `run()`. A live span can't straddle a step boundary — the run replays from the top on every hibernate/wake and an approval/wait node can suspend for hours — so the whole span tree is reconstructed once at completion from the replay-stable per-node timestamps and flushed in a single export (`emitWorkflowRunSpans` in `lib/workflow-tracing.ts`). It emits one `workflow.run` root span plus a child span per executed/skipped node, carrying ids and statuses only (never raw node error text). Node emission is capped (1500) and the export is bounded (5 s) so a pathological definition or a black-holed collector can't stall the run. The step uses `NO_RETRY` because the OTLP export is a non-idempotent side effect; a replay after a successful export can still duplicate telemetry but never corrupts the run, and emission never throws or fails the run.
+### Server-Side Validation
 
-The `WorkflowRunParams.traceparent` field carries the W3C trace context of the request that dispatched the run, stamped at `WORKFLOW_INTERPRETER.create()` time (`activeTraceparent()`). A sampled traceparent parents the `workflow.run` span into the dispatching trace; an unsampled or malformed one starts a fresh sampled root instead, keeping the originating trace id on the `valet.dispatch.trace_id` attribute for manual correlation.
+The worker-side validator (`packages/worker/src/lib/workflow-definition.ts`) checks:
+- Workflow is an object with non-empty `steps` array.
+- Each step has a `type` string.
+- `agent_message` steps require content.
+- `interrupt` and `await_response` must be boolean, `await_timeout_ms` must be >= 1000.
+- Nested `then`, `else`, `steps` arrays are recursively validated.
 
-`orchestrator` nodes always create a new `session_threads` row with `originType: 'automation'` before dispatching their prompt. The node output includes `{ dispatched, sessionId, threadId }`, plus `finalStatus` / `waited` when `wait.mode: 'until_idle'` is used. Waited orchestrator nodes also read the workflow-created thread after it is idle and output `response` with the final assistant text plus `lastMessage` (`{{nodes.<id>.data.lastMessage.content}}` for message metadata). If the node sets `outputSchema`, the final assistant text is parsed and validated against that schema; malformed or schema-invalid JSON is repaired with `repairModel` or user/org model preferences up to three times, then written to `{{nodes.<id>.data.output}}`. If the node sets `resultMode: 'transcript'`, the output also includes `transcript`, an ordered array of thread messages with ISO `createdAt` strings. Waiting polls `SessionAgentDO /thread-status?threadId=...`, which reports whether that thread still has queued or processing prompt rows. This avoids hanging on the orchestrator session's D1 lifecycle status, which normally remains `running` for long-lived orchestrators.
+Does **not** check for valid step types — that's only done in the runner-side compiler.
 
-`session` nodes using `wait.mode: 'until_idle'` wait on the spawned or target session's live runner activity, not only the D1 lifecycle row. The D1 row still controls deleted, terminal, and catastrophic states, but a live `running` session can finish the workflow step once `/status` reports a connected runner with no queued work. The node outputs `waitStatus` with the observed session wait result (`idle`, `hibernated`, `terminated`, or `timed_out`) and `finalStatus` with the workflow-friendly result (`completed` for successful idle/terminal wait states, otherwise the non-complete wait status). Downstream conditions that need to check whether a waited session finished should use `nodes.<id>.data.finalStatus == "completed"`.
+## WorkflowExecutorDO
 
-After a waited session reaches idle, the node reads the session's messages from `SessionAgentDO /messages`. The node output keeps lifecycle metadata at the top level and adds:
+Each execution gets its **own** DO instance, keyed by `executionId`. The DO manages three operations: enqueue, resume, and cancel.
 
-- `response` — final assistant message text, for example `{{nodes.scrape_yc.data.response}}`.
-- `lastMessage` — final assistant message metadata (`role`, `content`, `createdAt`, author/channel fields).
-- `output` — structured data parsed from `response`, for example `{{nodes.scrape_yc.data.output.companies}}`. If `outputSchema` is set, the parsed data must satisfy the schema; malformed or schema-invalid JSON is repaired with `repairModel`, the session node `model` in start mode, or user/org model preferences up to three times before the node fails.
-- `transcript` — ordered session messages only when the node sets `resultMode: 'transcript'`.
+### RuntimeState
 
-The parsed JSON is intentionally nested under `output` instead of merged into the session node envelope so agent-produced fields like `status`, `sessionId`, or `threadId` cannot overwrite workflow lifecycle metadata.
+Stored on the execution row in D1:
+
+```typescript
+interface RuntimeState {
+  executor?: {
+    dispatchCount: number;
+    firstEnqueuedAt: string;
+    lastEnqueuedAt: string;
+    sessionId?: string;
+    triggerType: 'manual' | 'webhook' | 'schedule';
+    promptDispatchedAt?: string;
+    sessionStartedAt?: string;
+    workerOrigin?: string;
+    lastError?: string;
+  };
+}
+```
+
+### Session Bootstrapping
+
+When the DO receives an enqueue request and the workflow session needs a sandbox:
+1. Reads the existing session from D1.
+2. If session needs bootstrapping: calls `bootstrapWorkflowSession()`.
+3. Bootstrap starts a Modal sandbox via the SessionAgent DO (`SESSIONS` DO binding).
+4. The sandbox receives environment variables including `IS_WORKFLOW_SESSION=true`, `WORKFLOW_ID`, `WORKFLOW_EXECUTION_ID`.
+5. Once the session is running, dispatches the workflow payload via `POST http://do/workflow-execute`.
+
+### Dispatch Retry
+
+`enqueueWorkflowExecution()` retries up to 5 times with increasing delays (150ms * attempt) on transient errors (404, 408, 429, 500). Also handles 200 OK with `promptDispatched=false`.
+
+### Workflow Hash Computation
+
+The DO has its own canonical hash computation that normalizes the workflow definition by recursively deep-sorting all object keys, normalizing step IDs, and producing `sha256:XXXX` format hashes.
 
 ## Edge Cases & Failure Modes
 
 ### Idempotency
 
-Duplicate executions are prevented by the unique index on `(workflowId, idempotencyKey)`:
-
+Duplicate executions are prevented by the `idempotencyKey` unique index on `(workflowId, idempotencyKey)`. Key formats:
 - Manual: `manual:{workflowId}:{userId}:{clientRequestId}`
 - Webhook: `webhook:{triggerId}:{deliveryId or bodyHash}`
-- Schedule: per-tick dedupe via `workflow_schedule_ticks`
-- Test-run: `test-run:{workflowId}:{userId}:{clientRequestId}` (editor double-click protection)
-- Retry: `retry:{sourceExecutionId}:{userId}:{clientRequestId}` (retry button double-click protection)
+- Schedule: deduplication via `workflow_schedule_ticks` table
+
+### Stale Proposal Detection
+
+Proposals store `baseWorkflowHash`. Both creation and application validate this matches the current workflow hash. If the workflow was modified between proposal creation and apply, the apply is rejected.
 
 ### Webhook Signature Verification Gap
 
-The path-based `/webhooks/:path` endpoint constant-time-compares against `config.secret` when one is set. It does NOT verify provider-specific HMAC signatures (e.g. GitHub's `X-Hub-Signature-256`). Use the per-trigger URL + `X-Valet-Trigger-Token` for stronger auth.
+The webhook handler checks for signature header presence when a trigger has a `secret` configured, but does **not cryptographically verify** the actual signature value. This is a known gap.
+
+### Parallel Step Execution
+
+The `parallel` step type exists in the compiler and engine, but executes sub-steps **sequentially**. No actual parallelism is implemented.
 
 ### Sync-All Reconciliation
 
-`syncAllWorkflows()` is a full reconciliation: it deletes any existing workflows NOT in the incoming set. Intended for plugin startup; destructive by design.
+`syncAllWorkflows()` performs a full reconciliation: it deletes any existing workflows NOT in the incoming set. This is a destructive operation intended for plugin startup.
 
 ## Implementation Status
 
 ### Fully Implemented
+- Complete workflow CRUD with version history and rollback
+- Workflow sync from plugin (single + batch reconciliation)
+- Three trigger types: webhook, schedule, manual
+- Cron schedule evaluation with timezone support and tick deduplication
+- Webhook handler with variable mapping and idempotency
+- Execution lifecycle: create, run, complete, cancel
+- Concurrency limits (per-user: 5, global: 50)
+- WorkflowExecutorDO with session bootstrapping and dispatch retry
+- Runner-side workflow engine with step types: bash, tool, agent, agent_message, conditional, parallel, approval
+- Approval gates with deterministic resume tokens and replay-based resumption
+- Self-modification proposals: create, review, apply with hash-based stale detection
+- Version history with immutable snapshots and rollback
+- Client-side React Query hooks for all operations
 
-- Draft + published-version workflow lifecycle with restore
-- Three trigger types (webhook, schedule, manual) with one-time-token webhook auth
-- Cron schedule dispatch with timezone support, tick dedupe, and a catch-up pass
-- dag/v1 runtime on Cloudflare Workflows with the full node-type set (llm / tool / set / if / wait / approval / foreach / orchestrator / session / stop)
-- Approval gates via `workflow_approvals` + `step.waitForEvent`; flat and nested approve/deny endpoints
-- Cancellation pipeline with `cleanup_completed_at` gate, cron sweeps for stuck `cancelling` rows and stuck approvals
-- Concurrency-slot reclamation: interpreter-side finalization on an escaping throw plus the fail-closed `stale_executions` sweep
-- Per-execution trace rows in `workflow_execution_nodes` with retention TTL
-- Client UI: workflow detail with executions + pending approvals, executions list with inline approval action, trigger CRUD with one-shot token reveal
+### Partially Implemented / Stubbed
+- **`propose` CLI command**: returns hardcoded stub. Server-side proposal API works, but CLI-based proposal generation from natural language is not implemented.
+- **`pending_approvals` table**: schema exists but not actively used. Approvals use `resumeToken` on execution row.
+- **Webhook signature verification**: checks presence, not cryptographic validity.
+- **`parallel` step type**: runs sub-steps sequentially.
+- **`loop` and `subworkflow` step types**: valid in compiler but fall through to a no-op default handler.
 
-### Partially Implemented
+### Not Implemented
+- No shared TypeScript types for workflows in `packages/shared` — types exist only in client and service layers.
+- No UI for configuring `allowSelfModification` constraint.
+- No real-time step progress reporting during execution (completion reports all steps at once).
+- No workflow definition editor in the client.
 
-- **Provider-specific webhook signatures:** the `/webhooks/:path` route checks only secret presence/equality, not HMAC. The per-trigger URL with `X-Valet-Trigger-Token` is the preferred auth surface.
+Run details show recorded agent summaries above collapsed raw output. Step logs load inline on request, restricted to the checkpoint receipt's latest queue item and its authorized thread; repairs replace that receipt, so the view labels them as latest-attempt logs. Older checkpoints without a receipt cannot display unrelated assistant history as a substitute. Log reads filter before taking a bounded tail (200 initially, at most 2,000), and poll only while the displayed attempt is active.
+
+Structured-output nodes include their schema in the initial prompt. Failed submissions fail even with schema-valid output.
+Invalid successful output gets one schema-repair turn using prior tool results, without repeating side effects.
+When incomplete work remains actionable with existing allowed read tools, the repair instruction requests completion before the final JSON answer.
+JSON-only constrains the final answer, not intervening authorized tool calls.
+The repair preserves the original scope, permissions, constraints, and approval boundaries. It must not repeat completed actions or invent defaults.
+Genuine failures or blockers remain truthful failures, not fabricated successful results.
+Repair exhaustion fails the node. Checkpoint effects retain `repairAttempted` and `firstError`; the runtime never fabricates empty results.
+A valid empty array cannot prove inspection succeeded. Inventory workflows must require inspection status and evidence, then branch incomplete inspection to failure.

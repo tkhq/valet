@@ -69,7 +69,7 @@ Browser  <-- WS -->  CF Worker Route  <-- proxied -->  SessionAgentDO
 
 ### Channel 2: EventBusDO WebSocket (Secondary)
 
-Global singleton. Receives fire-and-forget notifications from SessionAgentDOs. Designed for cross-session notifications (dashboard updates). **Server-side is fully implemented but has no client-side consumer.**
+Global singleton. Receives fire-and-forget notifications from SessionAgentDOs and WorkflowExecutorDO. Designed for cross-session notifications (dashboard updates, workflow status). **Server-side is fully implemented but has no client-side consumer.**
 
 ```
 SessionAgentDO  -- POST /publish -->  EventBusDO  -- WS -->  (no client consumer)
@@ -170,16 +170,14 @@ This replaces any stale client state with the authoritative server state. Pendin
 | `chunk` | Streaming text delta | All clients |
 | `status` | Session/runner state changes | All clients |
 | `agentStatus` | Agent activity indicator | All clients |
-| `interactive_prompt` | Agent/user approval or question prompt; includes `threadId` when known so the client can show the active thread's pending prompt without being blocked by another thread | All clients |
-| `interactive_prompt_resolved` / `interactive_prompt_expired` | Interactive prompt terminal state | All clients |
-| `question` | Legacy agent question message | All clients |
+| `question` | Agent asking for input | All clients |
 | `error` | Error message | All clients |
 | `models` | Available model list | All clients |
 | `user.joined` / `user.left` | Presence changes | All clients |
 | `git-state` | Branch/commit updates | All clients |
 | `pr-created` | PR creation | All clients |
 | `files-changed` | File modification list | All clients |
-| `child-session` | Child session spawned; includes `threadId` when spawned from an orchestrator thread so cards can be scoped to that thread | All clients |
+| `child-session` | Child session spawned | All clients |
 | `title` | Title update | All clients |
 | `audit_log` | Audit entry | All clients |
 | `diff` | Git diff result | All clients |
@@ -297,7 +295,14 @@ The `subscribe` message type is parsed but explicitly not implemented. All event
 | `question.asked` | Agent asks a question |
 | `question.answered` | User answers a question |
 
-All emissions are fire-and-forget with catch blocks — EventBus failures never affect session operation.
+**WorkflowExecutorDO** (2 call sites):
+
+| Event Type | Category | Trigger |
+|------------|----------|---------|
+| `notification` | `workflow.execution.enqueued` | Workflow execution dispatched |
+| `notification` | `workflow.execution.{resumed\|denied\|cancelled}` | Workflow lifecycle action |
+
+All emissions are fire-and-forget with catch blocks — EventBus failures never affect session or workflow operation.
 
 ## Client Implementation
 
@@ -342,7 +347,7 @@ interface ChatState {
   diffData: DiffFile[] | null;
   runnerConnected: boolean;
   sessionTitle?: string;
-  childSessionEvents: ChildSessionEvent[]; // each event may carry threadId for thread-scoped cards
+  childSessionEvents: ChildSessionEvent[];
   reviewResult: ReviewResultData | null;
   // ...
 }
@@ -352,15 +357,13 @@ interface ChatState {
 
 | Message Type | Behavior |
 |-------------|----------|
-| `init` | Complete state replacement. Reconstructs child sessions from message history, preserving message `threadId` for thread-scoped cards. Normalizes connected users. Seeds audit log. Auto-selects model. |
+| `init` | Complete state replacement. Reconstructs child sessions from message history. Normalizes connected users. Seeds audit log. Auto-selects model. |
 | `message` | Adds new message. **Deduplicates by ID** — skips if message already exists. |
 | `message.updated` | Updates existing message in-place with content-wins rule. |
 | `chunk` | Appends text delta to message content and parts. Sets `streaming: true` on text part. |
 | `agentStatus` | Updates agent activity indicator. |
 | `status` | Handles question lifecycle, connected users, runner state, terminal detection. |
 | `user.joined` / `user.left` | Updates `connectedUsers` array. |
-
-`useChat` stores `interactive_prompt` events as client-side prompt state. The chat UI filters pending prompts by the active thread before rendering a prompt card, and the orchestrator thread sidebar derives its response-required bell from pending `question` or `approval` prompts with a resolvable `threadId`.
 
 **React Query cache sync:** when WebSocket reports a status change, the hook writes it directly to React Query cache and invalidates session lists. This keeps list views fresh without polling.
 
@@ -438,7 +441,7 @@ This prevents a race where an old socket's close handler fires after a new socke
 - V2 parts-based streaming protocol with hibernation recovery
 - Multiplayer presence tracking (join/leave/connected users)
 - EventBusDO with user-tagged broadcasting
-- Event emission from SessionAgentDO (7 event types)
+- Event emission from SessionAgentDO (7 event types) and WorkflowExecutorDO (notifications)
 - Client WebSocket hook with exponential backoff reconnection
 - Client chat state machine handling 23+ message types
 - Client-side message deduplication

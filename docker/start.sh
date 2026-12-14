@@ -2,27 +2,13 @@
 set -e
 
 export DISPLAY=:99
-export HOME=/workspace
-export AGENT_BROWSER_HOME="${AGENT_BROWSER_HOME:-/tmp/valet-agent-browser}"
-export AGENT_BROWSER_PROFILE="${AGENT_BROWSER_PROFILE:-/workspace/.agent-browser-profile}"
-export TMPDIR="${TMPDIR:-/tmp}"
-
-# First-boot setup: copy default dotfiles and create persistent bin dir
-[ ! -f /workspace/.bashrc ] && cp /root/.bashrc /workspace/.bashrc
-mkdir -p /workspace/.local/bin
+export HOME=/root
 
 OPENCODE_PORT=4096
 VSCODE_PORT=8765
 VNC_PORT=6080
 TTYD_PORT=7681
 GATEWAY_PORT=9000
-# Loopback-only control-plane API. Never added to Modal encrypted_ports.
-GATEWAY_INTERNAL_PORT=9001
-OPENCODE_RUNTIME_DIR="${OPENCODE_RUNTIME_DIR:-/tmp/valet-opencode}"
-VALET_PERSONA_DIR="${VALET_PERSONA_DIR:-${OPENCODE_RUNTIME_DIR}/persona}"
-export OPENCODE_RUNTIME_DIR
-export VALET_PERSONA_DIR
-mkdir -p "${AGENT_BROWSER_HOME}" "${AGENT_BROWSER_PROFILE}"
 
 echo "[start.sh] Starting Valet sandbox"
 echo "[start.sh] Session: ${SESSION_ID}"
@@ -33,12 +19,12 @@ echo "[start.sh] Starting VNC stack (Xvfb + fluxbox + x11vnc + websockify)"
 # Clean up stale lock/socket files from previous runs (e.g. after snapshot restore).
 # After a filesystem snapshot restore, all processes are dead but their lock files persist.
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
-rm -f "$HOME/.local/share/code-server/heartbeat" "$HOME/.local/share/code-server"/*.sock
+rm -f /root/.local/share/code-server/heartbeat /root/.local/share/code-server/*.sock
 Xvfb :99 -screen 0 1920x1080x24 &
 sleep 0.3
 # Pre-create fluxbox init file to suppress "Failed to read" config spam on stderr
-mkdir -p "$HOME/.fluxbox"
-cat > "$HOME/.fluxbox/init" <<'FBEOF'
+mkdir -p /root/.fluxbox
+cat > /root/.fluxbox/init <<'FBEOF'
 session.screen0.workspaces: 1
 session.screen0.toolbar.visible: false
 session.screen0.windowPlacement: RowSmartPlacement
@@ -54,23 +40,23 @@ echo "[start.sh] VNC accessible on port ${VNC_PORT}"
 # start.sh only sets up the global gitignore.
 
 # Global gitignore — prevent sandbox-injected dirs from being committed
-cat > "$HOME/.gitignore_global" << 'GITIGNORE'
+cat > /root/.gitignore_global << 'GITIGNORE'
 .valet/
 .opencode/
-.agents/
 GITIGNORE
-git config --global core.excludesFile "$HOME/.gitignore_global"
+git config --global core.excludesFile /root/.gitignore_global
 
 # ─── Workspace Setup ─────────────────────────────────────────────────
 # Repo cloning is handled by the Runner process. start.sh just sets up
 # a minimal workspace directory and writes initial repo context if available.
 WORK_DIR=/workspace
-mkdir -p "${WORK_DIR}" "${VALET_PERSONA_DIR}"
+mkdir -p "${WORK_DIR}/.opencode/state"
+export OPENCODE_DB="${WORK_DIR}/.opencode/state/opencode.db"
 
 # Write minimal repo context so services starting before the Runner clones
 # have some awareness of the target repo.
 if [ -n "${REPO_URL:-}" ]; then
-  mkdir -p "${VALET_PERSONA_DIR}"
+  mkdir -p "${WORK_DIR}/.valet/persona"
   {
     echo "# Repository Context"
     echo ""
@@ -80,7 +66,7 @@ if [ -n "${REPO_URL:-}" ]; then
     fi
     echo ""
     echo "The Runner will clone the repo and update this context after startup."
-  } > "${VALET_PERSONA_DIR}/00-repo-context.md"
+  } > "${WORK_DIR}/.valet/persona/00-repo-context.md"
 fi
 
 
@@ -117,7 +103,7 @@ echo "[start.sh] TTYD started in background"
 export WORK_DIR="${WORK_DIR}"
 
 echo "[start.sh] Starting Runner (manages OpenCode lifecycle)"
-echo "[start.sh] Ports: OpenCode=${OPENCODE_PORT} VSCode=${VSCODE_PORT} VNC=${VNC_PORT} TTYD=${TTYD_PORT} Gateway=${GATEWAY_PORT} GatewayInternal=${GATEWAY_INTERNAL_PORT}"
+echo "[start.sh] Ports: OpenCode=${OPENCODE_PORT} VSCode=${VSCODE_PORT} VNC=${VNC_PORT} TTYD=${TTYD_PORT} Gateway=${GATEWAY_PORT}"
 
 cd /runner
 exec bun run src/bin.ts \
@@ -125,5 +111,4 @@ exec bun run src/bin.ts \
   --do-url "${DO_WS_URL}" \
   --runner-token "${RUNNER_TOKEN}" \
   --session-id "${SESSION_ID}" \
-  --gateway-port "${GATEWAY_PORT}" \
-  --gateway-internal-port "${GATEWAY_INTERNAL_PORT}"
+  --gateway-port "${GATEWAY_PORT}"

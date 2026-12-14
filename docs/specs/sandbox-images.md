@@ -30,7 +30,7 @@ This spec covers:
 | Path | File | Used In |
 |------|------|---------|
 | **Modal SDK** (production) | `backend/images/base.py` | All production sandboxes |
-| **Dockerfile** (reference) | `docker/Dockerfile.sandbox` | Not used in production; reference/local testing |
+| **Dockerfile** (reference) | `Dockerfile` | Local dev only (OpenCode standalone) |
 | **Docker Compose** (local dev) | `Dockerfile` + `docker-compose.yml` | Local dev only (OpenCode standalone) |
 
 Production sandboxes are built exclusively via `backend/images/base.py` using Modal's Python image API. The Dockerfile exists for reference but has drifted from the Modal image.
@@ -63,12 +63,12 @@ Debian 12 (Bookworm) slim, GLIBC 2.36, Python 3.12 (added by Modal).
 | 1 | System packages | `.apt_install()` | Latest from apt |
 | 2 | Node.js | `.run_commands()` | 22 (pinned via `NODE_VERSION`) |
 | 3 | Bun | `.run_commands()` | Latest (curl installer, unpinned) |
-| 4 | OpenCode CLI + agent-browser | `.run_commands()` | `1.1.52` (pinned via `OPENCODE_VERSION`) |
+| 4 | OpenCode CLI + agent-browser | `.run_commands()` | `1.18.18` (pinned via `OPENCODE_VERSION`) |
 | 5 | Playwright Chromium | `.run_commands()` | Matches agent-browser's Playwright |
 | 6 | code-server | `.run_commands()` | Latest (installer, unpinned) |
 | 7 | VNC stack + Chromium | `.apt_install()` | Latest from apt |
 | 8 | TTYD | `.run_commands()` | `1.7.7` (pinned) |
-| 9 | whisper.cpp | `.apt_install("cmake")` + `.run_commands()` | `v1.9.1` (pinned `--branch`, built with `-DBUILD_SHARED_LIBS=ON`) |
+| 9 | whisper.cpp | `.apt_install("cmake")` + `.run_commands()` | HEAD (`--depth 1`, unpinned) |
 | 10 | Cache-bust echo | `.run_commands()` | `RUNNER_VERSION` string |
 | 11 | Runner package | `.add_local_dir()` + `.run_commands()` | From local source |
 | 12 | Workflow CLI wrapper | `.run_commands()` | N/A |
@@ -97,12 +97,12 @@ chromium, imagemagick, xdotool, ffmpeg
 |----------|---------|-------|-------|
 | Node.js | 22.x | NodeSource apt repo | Pinned major version |
 | Bun | Latest | `bun.sh/install` | Unpinned |
-| OpenCode (`opencode-ai`) | 1.1.52 | npm global install | Pinned |
+| OpenCode (`opencode-ai`) | 1.18.18 | npm global install | Pinned |
 | agent-browser | Latest | npm global install | Unpinned |
 | Playwright + Chromium | Matches agent-browser | `npx playwright install` | |
 | code-server | Latest | install.sh | Unpinned |
 | TTYD | 1.7.7 | GitHub release | Pinned |
-| whisper.cpp | v1.9.1 | `git clone --depth 1 --branch v1.9.1` | Pinned; built with `-DBUILD_SHARED_LIBS=ON` (shared libs copied to `/usr/local/lib`) |
+| whisper.cpp | HEAD | `git clone --depth 1` | Unpinned |
 | Chromium (system) | Latest | Debian apt | Unpinned |
 | Xvfb, fluxbox, x11vnc, websockify, noVNC | Latest | Debian apt | Unpinned |
 | imagemagick, xdotool, ffmpeg | Latest | Debian apt | Unpinned |
@@ -130,7 +130,7 @@ Copied into the image at `/opencode-config/`:
 - `tools/` — 63 custom TypeScript tool files
 - `skills/` — 3 skill directories (`browser/`, `workflows/`, `sandbox-tunnels/`)
 
-At runtime, the Runner's `OpenCodeManager` reads from `/opencode-config/`, merges with runtime config (custom providers, tool toggles, instructions), and writes the final config to `${OPENCODE_RUNTIME_DIR}/config/opencode/opencode.json`. Generated OpenCode config/state is ephemeral; `/workspace` remains reserved for the working tree and user-visible files.
+At runtime, the Runner's `OpenCodeManager` reads from `/opencode-config/`, merges with runtime config (custom providers, tool toggles, instructions), and writes the final config to `{workspace}/.opencode/opencode.json`.
 
 ### Baked-In Environment Variables
 
@@ -139,19 +139,13 @@ At runtime, the Runner's `OpenCodeManager` reads from `/opencode-config/`, merge
     "BUN_INSTALL": "/root/.bun",
     "PATH": "/root/.bun/bin:/usr/local/sbin:...",
     "DISPLAY": ":99",
-    "HOME": "/workspace",
-    "TMPDIR": "/tmp",
-    "OPENCODE_RUNTIME_DIR": "/tmp/valet-opencode",
-    "VALET_PERSONA_DIR": "/tmp/valet-opencode/persona",
-    "IMAGE_BUILD_VERSION": "2026-06-24-v55-agent-browser-home",
-    "AGENT_BROWSER_HOME": "/tmp/valet-agent-browser",
+    "HOME": "/root",
+    "IMAGE_BUILD_VERSION": "2026-02-23-v116-fix-skills-copy-recursive",
     "AGENT_BROWSER_EXECUTABLE_PATH": "/usr/bin/chromium",
-    "AGENT_BROWSER_PROFILE": "/workspace/.agent-browser-profile",
+    "AGENT_BROWSER_PROFILE": "/root/.agent-browser-profile",
     "PLAYWRIGHT_BROWSERS_PATH": "/ms-playwright",
 })
 ```
-
-`AGENT_BROWSER_HOME` must remain on a local filesystem because the native daemon creates Unix domain sockets there. The browser profile is intentionally separate and remains on `/workspace` for persistent cookies/session data.
 
 ## Cache Busting
 
@@ -165,12 +159,12 @@ No automated version bumping. The process is fully manual.
 .run_commands("echo 'RUNNER_VERSION=2026-02-22-v113-v2-turn-id-fix'")
 ```
 
-Placed before `add_local_dir` for the runner. Changing this string invalidates the runner copy layer and **all subsequent layers** (runner install, start.sh, opencode config, workspace, env vars). Use this when changing runner source, docker files, or OpenCode config.
+Placed before `add_local_dir` for the runner. Changing this string invalidates the runner copy layer and **all subsequent layers** (runner install, workflow CLI, start.sh, opencode config, workspace, env vars). Use this when changing runner source, docker files, or OpenCode config.
 
 **2. `IMAGE_BUILD_VERSION` env var (layer 16):**
 
 ```python
-"IMAGE_BUILD_VERSION": "2026-06-24-v55-agent-browser-home",
+"IMAGE_BUILD_VERSION": "2026-02-23-v116-fix-skills-copy-recursive",
 ```
 
 Set in the final `.env()` block. Changing this only invalidates the env layer itself. Serves primarily as a documentation marker for deployed version.
@@ -251,6 +245,7 @@ sandbox = await modal.Sandbox.create.aio(
     image=image,
     encrypted_ports=[4096, 9000],
     timeout=86400,                    # 24 hours max
+    idle_timeout=idle_timeout + 1800, # user timeout + 30-min buffer
     secrets=[modal.Secret.from_dict(secrets_dict)],
     volumes={
         "/workspace": modal.Volume.from_name(volume_name, create_if_missing=True),
@@ -258,8 +253,6 @@ sandbox = await modal.Sandbox.create.aio(
     },
 )
 ```
-
-Modal `idle_timeout` is intentionally not set. SessionAgent DO hibernates idle sessions and snapshots the filesystem. Modal's own sandbox idle detector does not treat the runner's outbound WebSocket or active OpenCode work as sandbox activity, so a Modal idle timeout can terminate active Valet sessions.
 
 ### Volumes
 
@@ -296,7 +289,7 @@ return image.object_id
 
 - Uses Modal's `snapshot_filesystem` API with 55-second timeout.
 - Returns a Modal image reference (`object_id`).
-- If sandbox already exited, `ConflictError` -> `SandboxAlreadyFinishedError`.
+- If sandbox already exited (idle timeout), `ConflictError` → `SandboxAlreadyFinishedError`.
 - Sandbox terminated **after** snapshot succeeds.
 - Snapshot ID stored in D1 `sessions.snapshot_image_id`.
 
@@ -321,7 +314,7 @@ image = modal.Image.from_id(snapshot_image_id)
 
 | Aspect | Modal Image | Dockerfile |
 |--------|-------------|-----------|
-| OpenCode package | `opencode-ai@1.1.52` | `@opencode-ai/cli` (old name, unpinned) |
+| OpenCode package | `opencode-ai@1.18.18` | `@opencode-ai/cli` (old name, unpinned) |
 | whisper.cpp | Included | Not included |
 | imagemagick, xdotool, ffmpeg | Included | Not included |
 | Runner build | Source copy + `bun install` | Multi-stage `bun build` to dist |
@@ -350,6 +343,7 @@ No Runner, no VNC, no code-server, no TTYD, no gateway. Only exposes port 4096. 
 ```python
 # backend/config.py
 DEFAULT_IDLE_TIMEOUT_SECONDS = 15 * 60    # 15 minutes
+MODAL_IDLE_TIMEOUT_BUFFER_SECONDS = 30 * 60  # 30 minutes beyond DO timeout
 MAX_TIMEOUT_SECONDS = 24 * 60 * 60       # 24 hours
 OPENCODE_PORT = 4096
 GATEWAY_PORT = 9000
@@ -368,7 +362,7 @@ WHISPER_MODELS_MOUNT = "/models/whisper"
 
 ### Snapshot Timeout
 
-Modal's `snapshot_filesystem` has a 55-second timeout. Large filesystem states (many installed packages, large repos) may exceed this. Recognized snapshot creation failures are surfaced to SessionAgent DO as snapshot failures; the DO terminates the sandbox and records the session as `terminated` with reason `snapshot_failed`.
+Modal's `snapshot_filesystem` has a 55-second timeout. Large filesystem states (many installed packages, large repos) may exceed this. The caller (SessionAgentDO) catches failures and sets session status to `error`.
 
 ### Snapshot vs. Volume Boundary
 
@@ -386,7 +380,7 @@ New image deploys only affect **new** sandboxes. Existing running or hibernated 
 
 ### Fully Implemented
 - Single base image via Modal Python SDK with 16 build layers
-- Full dev environment: Node 22, Bun, OpenCode 1.1.52, code-server, VNC, TTYD, Chromium, whisper.cpp
+- Full dev environment: Node 22, Bun, OpenCode 1.18.18, code-server, VNC, TTYD, Chromium, whisper.cpp
 - 63 custom OpenCode tools + 3 skills baked into image
 - Runner from local source with dependency install
 - Environment variable assembly from org keys, user credentials, GitHub OAuth, custom providers
@@ -403,7 +397,7 @@ New image deploys only affect **new** sandboxes. Existing running or hibernated 
 - **Automated version bumping:** entirely manual.
 - **Image build pipeline:** no CI/CD for image builds.
 - **Warm sandbox pools:** no pre-warmed sandboxes.
-- **Version pinning** for: Bun, code-server, apt packages.
+- **Version pinning** for: Bun, code-server, apt packages, whisper.cpp.
 
 ### Known Drift
 - `Dockerfile.sandbox` has diverged significantly from the Modal image (missing whisper, imagemagick, xdotool, ffmpeg, OpenCode config; uses old package name).

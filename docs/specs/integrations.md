@@ -100,22 +100,6 @@ Registered org repos.
 
 Custom OpenAI-compatible LLM providers (documented in [auth-access.md](auth-access.md), referenced here for completeness).
 
-### `credentials` table
-
-Unified encrypted credential rows keyed by owner and provider. Custom MCP OAuth connectors store per-user `oauth2` rows, and user-scoped custom MCP API-key/bearer connectors store per-user `api_key` rows with `provider = serviceSlug`. For custom MCP connectors, `api_key` is the storage credential type for both configurable API-key auth and standard bearer-token auth; the connector's own `authType` preserves the runtime/user-facing difference.
-
-| Column | Type | Notes |
-|--------|------|-------|
-| `id` | text PK | UUID |
-| `ownerType` | text | `'user'` or `'org'` |
-| `ownerId` | text | User/org identifier |
-| `provider` | text | Built-in service or custom MCP connector slug |
-| `credentialType` | text | `oauth2`, `api_key`, `bot_token`, `service_account`, or `app_install` |
-| `encryptedData` | text | PBKDF2-encrypted credential JSON |
-| `scopes` / `expiresAt` / `metadata` | text | Optional credential metadata |
-
-**Indexes:** unique on `(ownerType, ownerId, provider, credentialType)`.
-
 ### TypeScript Types
 
 ```typescript
@@ -195,8 +179,7 @@ The registry creates **fresh instances** each time — credentials must be set b
 - Entities: `messages`, `threads`, `labels`, `drafts`.
 - Full email operations: send, reply, draft, labels, attachments.
 - Auto token refresh via `gmailFetch()` (checks `expires_at`, refreshes if within 1 minute).
-- Write actions (`send_email`, `create_draft`, `update_draft`) accept markdown in `body`, render it to semantic HTML, and send `multipart/alternative` with the original markdown as the plain-text fallback.
-- MIME email construction uses outer reply headers plus plain-text and HTML body parts.
+- MIME email construction with multipart support.
 - OAuth scopes: `gmail.readonly`, `gmail.send`, `gmail.compose`, `gmail.modify`, `gmail.labels`.
 
 **GoogleCalendarIntegration:**
@@ -239,103 +222,9 @@ Token retrieval: decrypts from `oauth_tokens` table using `ENCRYPTION_KEY`.
 
 **Signature verification caveat:** Signature is computed over `JSON.stringify(payload)` (re-serialized), not the original raw body.
 
-## Slack (personal) — per-user OAuth
-
-A per-user Slack integration, distinct from the org bot install. Uses a
-Slack user token (`xoxp`) so the agent can act **as the user**: read their
-DMs and private-channel history, post as them, update their profile /
-status. Package: `packages/plugin-slack-user`.
-
-### Shared Slack app, distinct plugin
-
-Both the org bot (`plugin-slack`) and personal-OAuth (`plugin-slack-user`)
-use the same Slack app credentials (`SLACK_CLIENT_ID` /
-`SLACK_CLIENT_SECRET`). The app manifest declares both bot scopes and user
-scopes. Tradeoff: an admin reinstalling the app sees all declared scopes
-in the approval prompt, including the user scopes personal Slack needs.
-This is preferred over managing two separate Slack apps + two sets of env
-vars per deploy.
-
-The plugins are separately toggleable in admin plugin settings — disabling
-`slack` does NOT disable `slack-user`, and vice versa.
-
-### Routes
-
-| Method | Path | Purpose |
-|---|---|---|
-| `GET` | `/api/me/slack-user` | Status (oauthAvailable, connected, teamId, slackUserId) |
-| `POST` | `/api/me/slack-user/oauth/start` | Mint the Slack authorize URL with a signed state bound to the user |
-| `GET` | `/auth/slack-user/callback` | Slack redirects here after consent; exchanges the code and issues an encrypted claim blob (public, no auth middleware) |
-| `POST` | `/api/me/slack-user/oauth/claim` | Redeem the claim blob — the authenticated bind step |
-| `DELETE` | `/api/me/slack-user/oauth` | Disconnect (revoke credential + delete integration) |
-
-The callback lives at `/auth/slack-user/callback` — outside `/api/*` so it
-bypasses the shared bearer-auth middleware (Slack redirects the browser
-with no `Authorization` header). Sibling pattern of `/auth/github`.
-**Mount order matters**: it must be registered before the generic `/auth`
-router, whose `GET /:provider/callback` would otherwise shadow it (Hono
-dispatches in registration order).
-
-### Claim-based finalization (CSRF defense)
-
-The callback would be trivially CSRF'able if it bound the credential from
-the signed `state` alone: an attacker could mint a state for their own
-`userId` and deliver the resulting consent link to a victim — the
-victim's `xoxp` token would then land under the attacker's account.
-
-Defense: the callback persists **nothing**. It exchanges the code,
-validates scopes, then encrypts the exchange result (userId, xoxp token,
-metadata, 5-minute expiry) into an AES-GCM claim blob under the worker
-`ENCRYPTION_KEY` and redirects to
-`/integrations?slack_user=claim&claim=<blob>`. The frontend redeems the
-blob via the authenticated `POST /api/me/slack-user/oauth/claim`, which
-requires `claim.userId === authenticated user` before storing anything.
-That single check is the whole defense: no matter whose browser ran the
-consent flow or who obtains the blob (delivered link, URL leak, replay),
-the credential can only ever be bound by the user the flow was started
-for, over their own authenticated channel. A browser-bound cookie is
-unnecessary — which also sidesteps the cross-origin `Set-Cookie` drop
-that broke the earlier cookie-based design (frontend and worker run on
-different origins; browsers discard cookies set on cross-site fetch
-responses).
-
-Error codes surface as `?slack_user=error&reason=…` from the callback and
-as `{ error, code }` JSON from the claim endpoint; the frontend maps both
-through one label table (`user_mismatch`, `invalid_claim`,
-`claim_expired`, `already_linked`, `missing_scopes`, …).
-
-### Token exchange + storage
-
-- `slackUserProvider.getOAuthUrl` mints the authorize URL (scope=empty,
-  user_scope=SLACK_USER_SCOPES joined) from `/oauth/start`.
-- `slackUserProvider.exchangeOAuthCode` calls `oauth.v2.access` and
-  returns `{ access_token, scope, slack_user_id, team_id, team_name }`.
-- The callback validates every requested scope was granted (surfacing
-  `missing_scopes` on partial approval); the claim endpoint checks for cross-user collisions
-  via `json_extract(metadata, '$.slack_user_id')` (returns
-  `already_linked` if a different user is already linked to that Slack
-  identity), then `storeCredential` + `ensureIntegration` (atomic
-  upsert on `(userId, service, scope)` — safe against concurrent
-  callbacks).
-
-### Revocation lifecycle
-
-Slack marks the token invalid on `token_revoked`, `invalid_auth`,
-`account_inactive`, `not_authed`. The plugin returns
-`ActionResult.revokeCredential = true` on any of these; the executor
-(`services/session-tools.executeAction`) then clears the credential row
-and marks the integration status `error` with a "reconnect" message so
-`GET /api/me/slack-user` reports `connected: false` on the next poll.
-
-### Risk levels
-
-Message-reading tools (`search_messages`, `read_history`, `read_thread`)
-are `medium` (require_approval) — the owner's private DMs are readable
-by anything driving the agent (prompt injection, another participant,
-workflow nodes) otherwise. `list_channels` is `low` (metadata-only).
-All write / act-as tools are `high`.
-
 ## Telegram Bot
+
+> **Superseded by the v2 channel transport.** Everything below this note describes the legacy Cloudflare Worker path (`packages/worker`, `packages/client`) — per-user bot tokens, D1-backed `user_telegram_config`, `/telegram/webhook/:userId`. It is frozen but still the deployed production path (`packages/worker` is pinned to commit `35b398e5`; see root `CLAUDE.md`). The greenfield `packages/api` stack (`ChannelHost` in `packages/api/src/channels/host.ts`, `TelegramTransport` in `packages/plugin-telegram/src/transport/`) implements the same integration as an org-level `ChannelTransport` plugin instead: one org-owned bot token via the generic credential store (no per-user `user_telegram_config`), config-driven webhook-or-long-poll ingress, and orchestrator-first DM routing. See `docs/specs/2026-07-15-telegram-channel-design.md` (Status: Implemented) for the current design, and `docs/specs/2026-07-11-orchestrator-engine-design.md`'s "Channel Bindings and Routing" section for how it plugs into the v2 orchestrator.
 
 ### Setup Flow
 
@@ -361,16 +250,11 @@ Per-user webhook endpoint called by Telegram. For each incoming message:
 - Media: downloads file, converts to base64 data URL, creates attachment payload.
 - **Routing:** checks for channel binding by `telegramScopeKey(userId, chatId)`. If found → bound session. If not → orchestrator via `dispatchOrchestratorPrompt()`.
 
-**Inline callback buttons:** approval callbacks resolve via the D1 invocation record. Question callbacks do not have D1 records, so the webhook uses the callback message's chat ID to check the same channel binding first, then falls back to the user's orchestrator session. If Telegram rejects an inline-button question message, the transport falls back to a text question listing the options so the user can answer by reply.
-
-**Question replies:** bound Telegram webhook dispatches include the Valet `userId` as `authorId`. Session question-answer capture checks the original external channel (`telegram:<chatId>`) before the normalized orchestrator thread (`thread:<uuid>`), so typed replies from Telegram answer pending Telegram questions instead of aborting or queueing a new prompt.
-
 ### Utilities
 
 - `markdownToTelegramHtml()` — converts Markdown to Telegram-compatible HTML (code blocks, bold, italic, links with entity escaping).
 - `sendTelegramMessage()` — sends text with HTML parse mode.
 - `sendTelegramPhoto()` — sends photos via multipart upload with optional caption.
-- `sendInteractivePrompt()` — sends Telegram inline-keyboard prompts when possible and falls back to a text prompt when Telegram rejects the inline buttons.
 
 ### Disconnect
 
@@ -421,14 +305,11 @@ Four separate credential storage mechanisms coexist:
 | Mechanism | Storage | Used By |
 |-----------|---------|---------|
 | `oauth_tokens` table (D1, AES-256-GCM) | `db.upsertOAuthToken()` | GitHub login, Google login, GitHub API proxy |
-| `credentials` table (D1, PBKDF2 encrypted JSON) | `storeCredential()` / `getCredential()` | MCP OAuth, user-scoped custom MCP API keys/bearer tokens, Telegram, service-account credentials |
 | `API_KEYS` Durable Object | `env.API_KEYS.idFromName(userId)` | Generic integration framework |
 | `user_credentials` table (D1, AES-256-GCM) | `db.setUserCredential()` | 1Password service account token |
 | `user_telegram_config` table (D1, AES-256-GCM) | `db.saveUserTelegramConfig()` | Telegram bot token |
 
 The generic framework and the production GitHub path store credentials **independently**. Configuring GitHub through the framework stores the token in the DO; logging in with GitHub stores it in D1. They are not connected.
-
-Custom MCP connector slugs must not retain competing user credential rows across auth-family changes. When a connector moves between OAuth and user-scoped API-key/bearer auth, existing user integration rows and credentials for that slug are cleared, and reconnect deletes any stale credential row of the incompatible type before storing the new row.
 
 ## API Contract
 
@@ -488,14 +369,7 @@ Each user's Telegram bot has its own webhook URL (`/telegram/webhook/:userId`). 
 
 ### Integration OAuth vs Login OAuth
 
-The integration routes (`GET /api/integrations/:service/oauth`) provide OAuth URLs for connecting services *within* the integration framework. These are distinct from the login OAuth routes (`GET /auth/github`, `GET /auth/google`). The integration OAuth callback returns raw credentials to the client but does not automatically create the integration record. Integration OAuth `redirect_uri` values must exactly match `${FRONTEND_URL}/integrations/callback` before authorization starts or callback exchange runs.
-
-Custom MCP connectors configured with OAuth support two client modes:
-
-- **Admin-provided OAuth client:** `oauthClientId` is set. The worker uses the connector's stored authorization/token endpoints, optional client secret, PKCE, and the MCP server URL as the OAuth `resource`.
-- **Dynamic MCP OAuth client:** `oauthClientId` is `null`. The admin form must allow saving this state. The worker discovers the MCP server's authorization server metadata through the outbound URL policy, validates discovered authorization/token/registration endpoints, performs dynamic client registration, caches the resulting client in `mcp_oauth_clients`, and uses that cached client for authorization-code exchange and token refresh. Dynamic token exchange and refresh include the MCP server URL as the OAuth `resource`.
-
-Dynamic client cache rows are connector-owned runtime state. They must be deleted when a custom connector's server/auth identity changes and as part of connector deletion, so a recreated or retargeted connector cannot reuse stale authorization/token endpoints. Non-identity edits such as status, scopes, and additional headers must not delete dynamic client rows, because existing refresh tokens depend on the cached client.
+The integration routes (`GET /api/integrations/:service/oauth`) provide OAuth URLs for connecting services *within* the integration framework. These are distinct from the login OAuth routes (`GET /auth/github`, `GET /auth/google`). The integration OAuth callback returns raw credentials to the client but does not automatically create the integration record.
 
 ### Client-Side Update Hook Mismatch
 

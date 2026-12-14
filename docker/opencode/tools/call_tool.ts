@@ -1,6 +1,5 @@
 import { tool } from "@opencode-ai/plugin"
 import { formatOutput } from "./_format"
-import { parseToolParams } from "./_params"
 
 export default tool({
   description:
@@ -10,19 +9,14 @@ export default tool({
       .string()
       .describe("The fully-qualified tool ID (e.g. 'gmail:send_email', 'github:create_issue')"),
     params: tool.schema
-      .union([
-        tool.schema.record(tool.schema.string(), tool.schema.unknown()),
-        tool.schema.string(),
-      ])
+      .string()
       .optional()
-      .describe(
-        "Parameters for the tool, as a JSON object matching the schema from list_tools. Pass the object directly — do not stringify it.",
-      ),
+      .describe("JSON object of parameters for the tool. Must match the schema from list_tools."),
     summary: tool.schema
       .string()
       .describe("A brief, human-readable summary of what this tool call will do and why. This is shown to the user for approval. Example: 'Send a Slack message to #engineering with the deployment status update'"),
   },
-  async execute(args, ctx) {
+  async execute(args) {
     try {
       if (!args.tool_id) {
         return "Error: tool_id is required. Use list_tools to discover available tools."
@@ -31,24 +25,18 @@ export default tool({
         return "Error: summary is required. Provide a brief human-readable description of what this tool call does."
       }
 
-      const parsed = parseToolParams(args.params)
-      if (!parsed.ok) {
-        return parsed.error
-      }
-      const params = parsed.params
-
-      // Pass the calling OpenCode session id so the DO can resolve the
-      // originating channel without falling back to a non-deterministic
-      // "most recent processing row" guess when multiple threads are running
-      // concurrently on this session.
-      const headers: Record<string, string> = { "Content-Type": "application/json" }
-      if (ctx?.sessionID) {
-        headers["x-opencode-session-id"] = ctx.sessionID
+      let params: Record<string, unknown> = {}
+      if (args.params) {
+        try {
+          params = JSON.parse(args.params)
+        } catch {
+          return "Error: params must be a valid JSON object."
+        }
       }
 
-      const res = await fetch("http://127.0.0.1:9001/api/tools/call", {
+      const res = await fetch("http://localhost:9000/api/tools/call", {
         method: "POST",
-        headers,
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ toolId: args.tool_id, params, summary: args.summary }),
       })
 

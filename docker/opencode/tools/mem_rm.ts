@@ -18,7 +18,7 @@ export default tool({
     try {
       const params = new URLSearchParams({ path: args.path })
       const res = await fetch(
-        `http://127.0.0.1:9001/api/memory?${params.toString()}`,
+        `http://localhost:9000/api/memory?${params.toString()}`,
         { method: "DELETE" },
       )
 
@@ -27,7 +27,7 @@ export default tool({
         return `Failed to delete: ${errText}`
       }
 
-      const data = (await res.json()) as { deleted: number; inboundWarning?: string | null }
+      const data = (await res.json()) as { deleted: number }
       // The service returns the count of files deleted; HTTP 200 = call succeeded.
       // 0 deletions means the path didn't match anything (legitimate "not found").
       if (!data.deleted) {
@@ -37,11 +37,7 @@ export default tool({
       const label = args.path.endsWith("/")
         ? `${data.deleted} file${data.deleted !== 1 ? "s" : ""} removed`
         : "deleted"
-      const lines = [`Deleted: ${args.path} (${label})`]
-      if (data.inboundWarning) {
-        lines.push(data.inboundWarning)
-      }
-      return lines.join("\n")
+      return `Deleted: ${args.path} (${label})`
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       return `Failed to delete memory: ${msg}`
